@@ -13,7 +13,67 @@ export interface AudioManagerCallbacks {
   onProgress?: (progress: number) => void;
   onComplete?: (id: string) => void;
   onQueueEmpty?: () => void;
+  onVoiceResolved?: (voiceName: string, lang: string) => void;
   onError?: (err: string) => void;
+}
+
+const MALE_VOICE_RE =
+  /\b(male|prabhat|ravi|rishi|arjun|madhur|david|mark|george|guy|ryan|andrew|brian|william|daniel|alex|oliver|james|thomas|eric|christopher|roger|steffan|matthew|joey|justin|kevin|russell|arthur|gordon|lee|fred)\b/i;
+const FEMALE_VOICE_RE =
+  /\b(female|neerja|heera|zira|samantha|victoria|karen|tessa|moira|aria|jenny|michelle|ana|ava|emma|sonia|libby|hazel|susan|kalpana|swara|lekha|priya|anushka|veena|aditi|raveena|kajal|kavya|eva)\b/i;
+const NATURAL_VOICE_RE = /natural|neural|online|google/i;
+
+export function pickPreferredBrowserVoice(
+  voices: SpeechSynthesisVoice[],
+  targetLang: string,
+  preferMale: boolean
+): SpeechSynthesisVoice | undefined {
+  if (!voices.length) return undefined;
+  const langPrefix = targetLang.slice(0, 2).toLowerCase();
+  const isExact = (v: SpeechSynthesisVoice) => v.lang.toLowerCase() === targetLang.toLowerCase();
+  const isPrefix = (v: SpeechSynthesisVoice) => v.lang.toLowerCase().startsWith(langPrefix);
+
+  if (preferMale) {
+    const isMale = (v: SpeechSynthesisVoice) =>
+      MALE_VOICE_RE.test(v.name) && !FEMALE_VOICE_RE.test(v.name);
+    const isNotFemale = (v: SpeechSynthesisVoice) => !FEMALE_VOICE_RE.test(v.name);
+
+    return (
+      voices.find((v) => isExact(v) && isMale(v) && NATURAL_VOICE_RE.test(v.name)) ||
+      voices.find((v) => isExact(v) && isMale(v)) ||
+      voices.find((v) => isPrefix(v) && isMale(v) && NATURAL_VOICE_RE.test(v.name)) ||
+      voices.find((v) => isPrefix(v) && isMale(v)) ||
+      voices.find((v) => isExact(v) && isNotFemale(v)) ||
+      voices.find((v) => isPrefix(v) && isNotFemale(v)) ||
+      voices.find((v) => isExact(v)) ||
+      voices.find((v) => isPrefix(v))
+    );
+  }
+
+  return (
+    voices.find((v) => isExact(v) && NATURAL_VOICE_RE.test(v.name)) ||
+    voices.find((v) => isExact(v)) ||
+    voices.find((v) => isPrefix(v) && NATURAL_VOICE_RE.test(v.name)) ||
+    voices.find((v) => isPrefix(v))
+  );
+}
+
+function ensureVoicesLoaded(timeoutMs = 500): Promise<SpeechSynthesisVoice[]> {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+    return Promise.resolve([]);
+  }
+  const existing = window.speechSynthesis.getVoices();
+  if (existing.length > 0) return Promise.resolve(existing);
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      window.speechSynthesis.removeEventListener("voiceschanged", onChange);
+      resolve(window.speechSynthesis.getVoices());
+    };
+    const onChange = () => done();
+    const timer = window.setTimeout(done, timeoutMs);
+    window.speechSynthesis.addEventListener("voiceschanged", onChange);
+  });
 }
 
 export class AudioPlaybackManager {
@@ -207,28 +267,35 @@ export class AudioPlaybackManager {
     });
   }
 
-  private playBrowserSpeech(text: string, language: string): Promise<void> {
+  private async playBrowserSpeech(text: string, language: string): Promise<void> {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      return;
+    }
+    const voices = await ensureVoicesLoaded(500);
     return new Promise((resolve) => {
-      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-        resolve();
-        return;
-      }
       try {
         window.speechSynthesis.cancel();
         const utter = new SpeechSynthesisUtterance(text);
         const hasDevanagari = /[\u0900-\u097F]/.test(text);
         const targetLang = hasDevanagari || language === "hi" || language === "hi-IN" ? "hi-IN" : "en-IN";
-        utter.lang = targetLang;
+        // Switch English responses to a male voice (bilingual/Hindi opening remains the original female voice)
+        const preferMale = !hasDevanagari && targetLang.startsWith("en");
+        const preferred = pickPreferredBrowserVoice(voices, targetLang, preferMale);
+
+        if (preferred) {
+          utter.voice = preferred;
+          // Match utter.lang to the selected voice's locale so Chrome/Edge honors en-GB/en-US male voices
+          utter.lang = preferred.lang;
+          const isExplicitMale = MALE_VOICE_RE.test(preferred.name) && !FEMALE_VOICE_RE.test(preferred.name);
+          utter.pitch = preferMale && !isExplicitMale ? 0.85 : 1.0;
+          this.callbacks.onVoiceResolved?.(preferred.name, preferred.lang);
+        } else {
+          utter.lang = targetLang;
+          utter.pitch = preferMale ? 0.85 : 1.0;
+          this.callbacks.onVoiceResolved?.("system-default", targetLang);
+        }
         utter.rate = this.speed;
         utter.volume = this.effectiveVolume();
-
-        // Pick best natural available voice for Indian English / Hindi if present
-        const voices = window.speechSynthesis.getVoices();
-        const preferred =
-          voices.find((v) => v.lang === targetLang && /natural|neural|google/i.test(v.name)) ||
-          voices.find((v) => v.lang === targetLang) ||
-          voices.find((v) => v.lang.startsWith(targetLang.slice(0, 2)));
-        if (preferred) utter.voice = preferred;
 
         const safetyTimer = setTimeout(() => resolve(), Math.max(4000, text.length * 110));
         utter.onend = () => {

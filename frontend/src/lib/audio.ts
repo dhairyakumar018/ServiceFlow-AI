@@ -1,4 +1,5 @@
 // Real Web Audio API DTMF tones, simulated ringback, and browser SpeechSynthesis (zero paid voice services).
+import { pickPreferredBrowserVoice } from "./audioManager";
 
 const DTMF_FREQS: Record<string, [number, number]> = {
   "1": [697, 1209], "2": [697, 1336], "3": [697, 1477],
@@ -74,7 +75,15 @@ export function speakText(
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(text);
     const hasDevanagari = /[\u0900-\u097F]/.test(text);
-    utter.lang = hasDevanagari || lang === "hi" ? "hi-IN" : "en-IN";
+    const targetLang = hasDevanagari || lang === "hi" || lang === "hi-IN" ? "hi-IN" : "en-IN";
+    const preferMale = !hasDevanagari && targetLang.startsWith("en");
+    const preferred = pickPreferredBrowserVoice(window.speechSynthesis.getVoices(), targetLang, preferMale);
+    if (preferred) {
+      utter.voice = preferred;
+      utter.lang = preferred.lang;
+    } else {
+      utter.lang = targetLang;
+    }
     utter.rate = 1.0;
     utter.onstart = () => opts?.onStart?.();
     utter.onend = () => opts?.onEnd?.();

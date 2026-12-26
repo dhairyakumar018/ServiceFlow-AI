@@ -82,7 +82,7 @@ class Settings(BaseSettings):
     sarvam_stt_model: str = "saaras:v4"
     azure_speech_key: str = ""
     azure_speech_region: str = "centralindia"
-    azure_voice_en: str = "en-IN-NeerjaNeural"
+    azure_voice_en: str = "en-IN-PrabhatNeural"
     azure_voice_hi: str = "hi-IN-SwaraNeural"
     deepgram_api_key: str = ""
     voice_timeout_seconds: float = 15.0

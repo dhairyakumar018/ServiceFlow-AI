@@ -248,6 +248,12 @@ export function CallWorkspacePage({
         setPlayingMsgId(null);
         setAudioPlaybackStatus("idle");
       },
+      onVoiceResolved: (voiceName, voiceLang) => {
+        setTtsMeta((prev) => ({
+          ...prev,
+          voice: `${voiceName} (${voiceLang})`,
+        }));
+      },
       onQueueEmpty: () => {
         setPlayingMsgId(null);
         setAudioProgress(0);
@@ -826,10 +832,11 @@ export function CallWorkspacePage({
       setPlayingMsgId(null);
       return;
     }
+    const langForReplay = /[\u0900-\u097F]/.test(text) ? "hi-IN" : resolveEffectiveVoiceLang(selectedLanguage);
     audioMgrRef.current.enqueue({
       id: msgId,
       text,
-      language: resolveEffectiveVoiceLang(selectedLanguage),
+      language: langForReplay,
       isReplay: true,
     });
   }

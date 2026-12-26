@@ -128,12 +128,17 @@ export function SettingsPage({
         speed: voicePrefs.speed,
       });
       const blob = res.audio_base64 && !res.fallback_to_browser ? base64ToBlob(res.audio_base64, res.mime_type) : null;
+      if (res.fallback_to_browser) {
+        mgr.setCallbacks({
+          onVoiceResolved: (voiceName, voiceLang) => {
+            setMsg(`Previewing via browser SpeechSynthesis: ${voiceName} (${voiceLang}).`);
+          },
+        });
+      }
       mgr.enqueue({ id: `preview-${Date.now()}`, text: res.spoken_text || sample, language: voicePrefs.language, audioBytes: blob, isReplay: true });
-      setMsg(
-        res.fallback_to_browser
-          ? `Previewing via browser SpeechSynthesis (${res.error || "no server TTS API key configured"}).`
-          : `Previewing via ${res.provider} (${res.model}, ${res.cached ? "cached" : `${res.latency_ms} ms`}).`
-      );
+      if (!res.fallback_to_browser) {
+        setMsg(`Previewing via ${res.provider} (${res.model}, ${res.cached ? "cached" : `${res.latency_ms} ms`}).`);
+      }
     } catch (e: unknown) {
       setMsg(e instanceof Error ? e.message : "Voice preview failed.");
     }

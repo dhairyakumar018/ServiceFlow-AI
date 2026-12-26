@@ -159,7 +159,7 @@ class SarvamTTSProvider(TTSProvider):
     ) -> TTSResult:
         s = get_settings()
         lang_code = detect_speech_language(text, language)
-        speaker = voice_id or s.sarvam_tts_speaker
+        speaker = voice_id or ("abhilash" if lang_code == "en-IN" else s.sarvam_tts_speaker)
         model = s.sarvam_tts_model
         t0 = time.perf_counter()
         payload = {
