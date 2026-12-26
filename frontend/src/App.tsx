@@ -60,9 +60,21 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [dark, setDark] = useState(false);
   const [voicePrefs, setVoicePrefs] = useState<VoicePrefs>({
-    autoSpeak: false,
+    autoSpeak: true,
+    continuousListening: true,
+    allowBargeIn: false,
     muted: false,
     dtmfEnabled: true,
+    ringEnabled: true,
+    volume: 1.0,
+    speed: 1.0,
+    silenceMs: 1100,
+    energyThreshold: 0.04,
+    ttsProvider: "auto",
+    sttProvider: "auto",
+    voiceId: "",
+    language: "auto",
+    micDeviceId: "",
   });
 
   const [health, setHealth] = useState<HealthInfo | null>(null);

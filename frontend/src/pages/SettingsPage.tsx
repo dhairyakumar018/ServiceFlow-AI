@@ -1,6 +1,15 @@
-import { useState } from "react";
-import { Moon, RotateCcw, Shield, Sun, Volume2 } from "lucide-react";
-import { api, getDemoSessionId, getOperatorHeader, setOperatorHeader, type HealthInfo } from "../api";
+import { useEffect, useState } from "react";
+import { Moon, Play, RotateCcw, Shield, Sun, Volume2 } from "lucide-react";
+import {
+  api,
+  getDemoSessionId,
+  getOperatorHeader,
+  setOperatorHeader,
+  type HealthInfo,
+  type VoiceProvidersInfo,
+} from "../api";
+import { AudioPlaybackManager, base64ToBlob } from "../lib/audioManager";
+import { listAudioInputDevices } from "../lib/vadListener";
 import type { VoicePrefs } from "./CallWorkspacePage";
 
 interface Props {
@@ -22,13 +31,65 @@ export function SettingsPage({
 }: Props) {
   const [adminKey, setAdminKey] = useState(getOperatorHeader("admin"));
   const [liveKey, setLiveKey] = useState(getOperatorHeader("live"));
+  const [providers, setProviders] = useState<VoiceProvidersInfo | null>(null);
+  const [mics, setMics] = useState<MediaDeviceInfo[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    api.voiceProviders().then(setProviders).catch(() => {});
+    listAudioInputDevices().then(setMics).catch(() => {});
+  }, []);
+
+  const selectedTtsMeta = providers?.tts.providers.find((p) => p.id === voicePrefs.ttsProvider);
 
   function saveKeys() {
     setOperatorHeader("admin", adminKey);
     setOperatorHeader("live", liveKey);
-    setMsg("Session keys saved locally in browser sessionStorage (cleared when tab closes).");
+    setMsg("Session keys saved locally in browser sessionStorage (never sent to frontend logs or git).");
+  }
+
+  async function previewVoice() {
+    setMsg(null);
+    const mgr = new AudioPlaybackManager();
+    mgr.unlock();
+    mgr.setVolume(voicePrefs.volume);
+    mgr.setSpeed(voicePrefs.speed);
+    const sample =
+      voicePrefs.language === "hi-IN"
+        ? "नमस्ते, मैं ServiceFlow से बात कर रही हूँ। आपकी कल की अपॉइंटमेंट कन्फर्म करने के लिए कॉल किया है।"
+        : "Hello, this is ServiceFlow calling to confirm your appliance repair appointment for tomorrow.";
+    try {
+      const res = await api.voiceTTS({
+        text: sample,
+        provider: voicePrefs.ttsProvider,
+        language: voicePrefs.language,
+        voice_id: voicePrefs.voiceId || undefined,
+        speed: voicePrefs.speed,
+      });
+      const blob = res.audio_base64 && !res.fallback_to_browser ? base64ToBlob(res.audio_base64, res.mime_type) : null;
+      mgr.enqueue({ id: `preview-${Date.now()}`, text: res.spoken_text || sample, language: voicePrefs.language, audioBytes: blob, isReplay: true });
+      setMsg(
+        res.fallback_to_browser
+          ? `Previewing via browser SpeechSynthesis (${res.error || "no server TTS API key configured"}).`
+          : `Previewing via ${res.provider} (${res.model}, ${res.cached ? "cached" : `${res.latency_ms} ms`}).`
+      );
+    } catch (e: unknown) {
+      setMsg(e instanceof Error ? e.message : "Voice preview failed.");
+    }
+  }
+
+  async function testConnection() {
+    setMsg(null);
+    try {
+      const [h, vp] = await Promise.all([api.health(), api.voiceProviders()]);
+      setProviders(vp);
+      setMsg(
+        `Connection OK — API: ${h.status}, Postgres: ${h.services.postgres.ok ? "OK" : "ERR"}, MongoDB: ${h.services.mongodb.ok ? "OK" : "ERR"}, TTS default: ${vp.tts.active_default}, STT default: ${vp.stt.active_default}.`
+      );
+    } catch (e: unknown) {
+      setMsg(e instanceof Error ? e.message : "Connection test failed.");
+    }
   }
 
   async function resetDemo() {
@@ -46,11 +107,13 @@ export function SettingsPage({
   }
 
   return (
-    <div className="mx-auto max-w-[900px] space-y-5 p-5">
+    <div className="mx-auto max-w-[960px] space-y-5 p-5">
       <div>
-        <h1 className="text-lg font-semibold tracking-tight text-slate-900 dark:text-white">Workspace Settings</h1>
+        <h1 className="text-lg font-semibold tracking-tight text-slate-900 dark:text-white">
+          Voice, Calling &amp; Workspace Settings
+        </h1>
         <p className="text-xs text-slate-500 dark:text-slate-400">
-          Preferences apply only to your current browser session. Server secrets are never exposed to the frontend.
+          Preferences are saved locally in your browser. All provider API keys stay strictly on the server.
         </p>
       </div>
 
@@ -60,55 +123,196 @@ export function SettingsPage({
         </div>
       )}
 
-      {/* Appearance & Voice */}
-      <div className="rounded-lg border border-slate-200 bg-white p-4 space-y-4 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            {dark ? <Moon className="h-4 w-4 text-blue-400" /> : <Sun className="h-4 w-4 text-amber-500" />}
-            <div>
-              <div className="text-sm font-medium text-slate-900 dark:text-white">Appearance Theme</div>
-              <div className="text-[11px] text-slate-500">Switch between crisp light and dark navy workspaces.</div>
-            </div>
+      {/* Voice & Calling Section */}
+      <div className="space-y-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
+            <Volume2 className="h-4 w-4 text-blue-600" /> Voice &amp; Calling Providers
           </div>
-          <button
-            onClick={onToggleDark}
-            className="rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-          >
-            {dark ? "Switch to Light" : "Switch to Dark"}
-          </button>
+          <div className="flex gap-2">
+            <button
+              onClick={testConnection}
+              className="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200"
+            >
+              Connection Test
+            </button>
+            <button
+              onClick={previewVoice}
+              className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-700"
+            >
+              <Play className="h-3 w-3" /> Preview Voice
+            </button>
+          </div>
         </div>
 
-        <div className="border-t border-slate-100 pt-4 dark:border-slate-800">
-          <div className="mb-3 flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-white">
-            <Volume2 className="h-4 w-4 text-blue-600" /> Voice &amp; Audio Simulator
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <SelectField
+            label="TTS Provider"
+            value={voicePrefs.ttsProvider}
+            onChange={(v) => onChangeVoicePrefs({ ...voicePrefs, ttsProvider: v, voiceId: "" })}
+            options={[
+              { value: "auto", label: `Auto (${providers?.tts.active_default || "browser"})` },
+              ...(providers?.tts.providers.map((p) => ({
+                value: p.id,
+                label: `${p.id} ${p.configured ? "✓" : "(not set)"}`,
+              })) || [{ value: "browser", label: "browser ✓" }]),
+            ]}
+          />
+          <SelectField
+            label="STT Provider"
+            value={voicePrefs.sttProvider}
+            onChange={(v) => onChangeVoicePrefs({ ...voicePrefs, sttProvider: v })}
+            options={[
+              { value: "auto", label: `Auto (${providers?.stt.active_default || "browser"})` },
+              ...(providers?.stt.providers.map((p) => ({
+                value: p.id,
+                label: `${p.id} ${p.configured ? "✓" : "(not set)"}`,
+              })) || [{ value: "browser", label: "browser ✓" }]),
+            ]}
+          />
+          <SelectField
+            label="Preferred Language"
+            value={voicePrefs.language}
+            onChange={(v) => onChangeVoicePrefs({ ...voicePrefs, language: v })}
+            options={[
+              { value: "auto", label: "Auto-detect (EN/HI)" },
+              { value: "en-IN", label: "English (India)" },
+              { value: "hi-IN", label: "Hindi (India)" },
+            ]}
+          />
+          <SelectField
+            label="Voice Selection"
+            value={voicePrefs.voiceId}
+            onChange={(v) => onChangeVoicePrefs({ ...voicePrefs, voiceId: v })}
+            options={[
+              { value: "", label: "Provider Default" },
+              ...(selectedTtsMeta?.voices.map((v) => ({ value: v.id, label: v.label })) || []),
+            ]}
+          />
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div>
+            <label className="mb-1 flex justify-between text-[11px] font-medium text-slate-600 dark:text-slate-300">
+              <span>Speaker Volume</span>
+              <span>{Math.round(voicePrefs.volume * 100)}%</span>
+            </label>
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.05"
+              value={voicePrefs.volume}
+              onChange={(e) => onChangeVoicePrefs({ ...voicePrefs, volume: Number(e.target.value) })}
+              className="w-full accent-blue-600"
+            />
           </div>
-          <div className="space-y-2.5 text-xs">
-            <ToggleRow
-              label="Auto-speak agent replies (Browser SpeechSynthesis, EN/HI)"
-              checked={voicePrefs.autoSpeak}
-              onChange={(v) => onChangeVoicePrefs({ ...voicePrefs, autoSpeak: v })}
+          <div>
+            <label className="mb-1 flex justify-between text-[11px] font-medium text-slate-600 dark:text-slate-300">
+              <span>Speaking Speed</span>
+              <span>{voicePrefs.speed.toFixed(2)}x</span>
+            </label>
+            <input
+              type="range"
+              min="0.8"
+              max="1.25"
+              step="0.05"
+              value={voicePrefs.speed}
+              onChange={(e) => onChangeVoicePrefs({ ...voicePrefs, speed: Number(e.target.value) })}
+              className="w-full accent-blue-600"
             />
-            <ToggleRow
-              label="Play DTMF keypad tones & simulated ringback"
-              checked={voicePrefs.dtmfEnabled}
-              onChange={(v) => onChangeVoicePrefs({ ...voicePrefs, dtmfEnabled: v })}
-            />
-            <ToggleRow
-              label="Mute simulator audio"
-              checked={voicePrefs.muted}
-              onChange={(v) => onChangeVoicePrefs({ ...voicePrefs, muted: v })}
+          </div>
+          <div>
+            <label className="mb-1 flex justify-between text-[11px] font-medium text-slate-600 dark:text-slate-300">
+              <span>Silence Timeout (VAD)</span>
+              <span>{voicePrefs.silenceMs} ms</span>
+            </label>
+            <input
+              type="range"
+              min="600"
+              max="2400"
+              step="100"
+              value={voicePrefs.silenceMs}
+              onChange={(e) => onChangeVoicePrefs({ ...voicePrefs, silenceMs: Number(e.target.value) })}
+              className="w-full accent-blue-600"
             />
           </div>
         </div>
+
+        {mics.length > 0 && (
+          <SelectField
+            label="Microphone Input Device"
+            value={voicePrefs.micDeviceId}
+            onChange={(v) => onChangeVoicePrefs({ ...voicePrefs, micDeviceId: v })}
+            options={[
+              { value: "", label: "System Default Microphone" },
+              ...mics.map((m) => ({ value: m.deviceId, label: m.label || `Mic ${m.deviceId.slice(0, 6)}` })),
+            ]}
+          />
+        )}
+
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-xs">
+          <ToggleRow
+            label="Automatic AI speech playback"
+            checked={voicePrefs.autoSpeak}
+            onChange={(v) => onChangeVoicePrefs({ ...voicePrefs, autoSpeak: v })}
+          />
+          <ToggleRow
+            label="Continuous hands-free listening"
+            checked={voicePrefs.continuousListening}
+            onChange={(v) => onChangeVoicePrefs({ ...voicePrefs, continuousListening: v })}
+          />
+          <ToggleRow
+            label="Allow interruption (barge-in, experimental)"
+            checked={voicePrefs.allowBargeIn}
+            onChange={(v) => onChangeVoicePrefs({ ...voicePrefs, allowBargeIn: v })}
+          />
+          <ToggleRow
+            label="DTMF keypad tones"
+            checked={voicePrefs.dtmfEnabled}
+            onChange={(v) => onChangeVoicePrefs({ ...voicePrefs, dtmfEnabled: v })}
+          />
+          <ToggleRow
+            label="Simulated ringing sound"
+            checked={voicePrefs.ringEnabled}
+            onChange={(v) => onChangeVoicePrefs({ ...voicePrefs, ringEnabled: v })}
+          />
+          <ToggleRow
+            label="Mute simulator audio"
+            checked={voicePrefs.muted}
+            onChange={(v) => onChangeVoicePrefs({ ...voicePrefs, muted: v })}
+          />
+        </div>
+        <p className="text-[10.5px] text-slate-400">
+          Turn-based mode is recommended by default to prevent speaker-to-mic self-transcription feedback loops.
+          Browser SpeechSynthesis/SpeechRecognition serve as zero-cost fallbacks when no server TTS/STT key is set.
+        </p>
       </div>
 
-      {/* Session & Optional Operator Access Keys */}
-      <div className="rounded-lg border border-slate-200 bg-white p-4 space-y-3 dark:border-slate-800 dark:bg-slate-900">
+      {/* Appearance */}
+      <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-center gap-2.5">
+          {dark ? <Moon className="h-4 w-4 text-blue-400" /> : <Sun className="h-4 w-4 text-amber-500" />}
+          <div>
+            <div className="text-sm font-medium text-slate-900 dark:text-white">Appearance Theme</div>
+            <div className="text-[11px] text-slate-500">Switch between crisp light and dark navy workspaces.</div>
+          </div>
+        </div>
+        <button
+          onClick={onToggleDark}
+          className="rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+        >
+          {dark ? "Switch to Light" : "Switch to Dark"}
+        </button>
+      </div>
+
+      {/* Public Demo Security */}
+      <div className="space-y-3 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-white">
           <Shield className="h-4 w-4 text-blue-600" /> Public Demo Access (Optional)
         </div>
         <div className="text-[11px] text-slate-500">
-          Your isolated session ID: <code className="font-mono text-slate-700 dark:text-slate-300">{getDemoSessionId()}</code>
+          Session ID: <code className="font-mono text-slate-700 dark:text-slate-300">{getDemoSessionId()}</code>
         </div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
@@ -125,7 +329,7 @@ export function SettingsPage({
           </div>
           <div>
             <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">
-              X-Demo-Live-Key (unlocks live Gemini in public mode)
+              X-Demo-Live-Key (unlocks live LLM/TTS/STT in public mode)
             </label>
             <input
               type="password"
@@ -156,6 +360,35 @@ export function SettingsPage({
           {health?.public_demo_mode ? "ON" : "OFF"}
         </p>
       </div>
+    </div>
+  );
+}
+
+function SelectField({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  options: Array<{ value: string; label: string }>;
+  onChange: (v: string) => void;
+}) {
+  return (
+    <div>
+      <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">{label}</label>
+      <select
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="w-full rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+      >
+        {options.map((o) => (
+          <option key={o.value} value={o.value}>
+            {o.label}
+          </option>
+        ))}
+      </select>
     </div>
   );
 }

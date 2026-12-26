@@ -64,6 +64,32 @@ class Settings(BaseSettings):
     daily_live_llm_cap: int = 50
     enable_api_docs: bool = True
 
+    # Voice AI (TTS / STT) — all keys stay strictly server-side
+    tts_provider: str = Field(
+        default="auto",
+        pattern="^(auto|elevenlabs|sarvam|azure|browser)$",
+    )
+    stt_provider: str = Field(
+        default="auto",
+        pattern="^(auto|sarvam|deepgram|browser)$",
+    )
+    elevenlabs_api_key: str = ""
+    elevenlabs_model_id: str = "eleven_flash_v2_5"
+    elevenlabs_voice_id: str = "EXAVITQu4vr4xnSDxMaL"  # Warm neutral default; override in .env
+    sarvam_api_key: str = ""
+    sarvam_tts_model: str = "bulbul:v3"
+    sarvam_tts_speaker: str = "anushka"
+    sarvam_stt_model: str = "saaras:v4"
+    azure_speech_key: str = ""
+    azure_speech_region: str = "centralindia"
+    azure_voice_en: str = "en-IN-NeerjaNeural"
+    azure_voice_hi: str = "hi-IN-SwaraNeural"
+    deepgram_api_key: str = ""
+    voice_timeout_seconds: float = 15.0
+    max_concurrent_voice_calls: int = 10
+    max_call_duration_seconds: int = 600
+    max_audio_bytes: int = 2_000_000
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]

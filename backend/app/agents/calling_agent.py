@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from typing import Any
 
-CALLING_OPENING_PROMPT = "Press 1 to confirm tomorrow's visit, 2 to cancel, 3 to reschedule."
+CALLING_OPENING_PROMPT = (
+    "Hello, this is ServiceFlow. Press 1 to confirm tomorrow's visit, "
+    "2 to cancel, 3 to reschedule."
+)
 
 
 def parse_keypad_response(raw_value: str) -> tuple[str, str]:

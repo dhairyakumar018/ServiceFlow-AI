@@ -242,6 +242,37 @@ export interface CaseResult extends ValidationScenarioSpec {
   llm_mode: string;
 }
 
+export interface VoiceProvidersInfo {
+  tts: {
+    active_default: string;
+    providers: Array<{
+      id: string;
+      label: string;
+      configured: boolean;
+      model: string;
+      voices: Array<{ id: string; label: string; gender: string; lang: string }>;
+    }>;
+  };
+  stt: {
+    active_default: string;
+    providers: Array<{ id: string; label: string; configured: boolean; model: string }>;
+  };
+  limits: {
+    max_concurrent_voice_calls: number;
+    max_call_duration_seconds: number;
+    max_audio_bytes: number;
+  };
+}
+
+export interface TurnLatencyMetrics {
+  stt_ms: number;
+  agent_ms: number;
+  tts_ms: number;
+  total_ms: number;
+  tts_provider?: string;
+  cached?: boolean;
+}
+
 export const api = {
   health: () => req<HealthInfo>("/health"),
   overview: () => req<OverviewData>("/overview"),
@@ -300,4 +331,25 @@ export const api = {
   runTestCase: (caseId: number) => req<CaseResult>(`/tests/${caseId}/run`, { method: "POST" }),
   seedReset: () => req("/admin/seed?reset=true", { method: "POST" }),
   flushOutbox: () => req<{ processed: number; delivered: number; failed: number }>("/admin/outbox/flush", { method: "POST" }),
+  voiceProviders: () => req<VoiceProvidersInfo>("/voice/providers"),
+  voiceTTS: (payload: {
+    text: string;
+    provider?: string;
+    language?: string;
+    voice_id?: string;
+    speed?: number;
+    stability?: number;
+  }) =>
+    req<{
+      provider: string;
+      model: string;
+      voice: string;
+      mime_type: string;
+      audio_base64: string | null;
+      spoken_text: string;
+      latency_ms: number;
+      cached: boolean;
+      fallback_to_browser: boolean;
+      error: string | null;
+    }>("/voice/tts", { method: "POST", body: JSON.stringify(payload) }),
 };

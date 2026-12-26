@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ChevronDown, ChevronUp, ExternalLink } from "lucide-react";
-import type { RunLogs, RunState } from "../api";
+import type { RunLogs, RunState, TurnLatencyMetrics } from "../api";
 import { JsonViewer } from "./JsonViewer";
 import { StatusBadge } from "./StatusBadge";
 
@@ -32,11 +32,13 @@ const GRAPH_NODES = [
 export function InspectorDrawer({
   run,
   logs,
+  metrics,
   open,
   onToggle,
 }: {
   run: RunState | null;
   logs: RunLogs | null;
+  metrics?: TurnLatencyMetrics | null;
   open: boolean;
   onToggle: () => void;
 }) {
@@ -147,6 +149,14 @@ export function InspectorDrawer({
               <div className="text-[11px] text-slate-500 dark:text-slate-400">
                 Thread: <code className="text-slate-700 dark:text-slate-300">{run.thread_id}</code> · Retries: {run.retry_count} · Clarifications: {run.clarification_count}
               </div>
+              {metrics && (
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <MetricPill label="STT" value={`${metrics.stt_ms} ms`} />
+                  <MetricPill label="Agent" value={`${metrics.agent_ms} ms`} />
+                  <MetricPill label={`TTS (${metrics.tts_provider || "auto"})`} value={metrics.cached ? "0 ms (cache)" : `${metrics.tts_ms} ms`} />
+                  <MetricPill label="Total" value={`${metrics.total_ms} ms`} />
+                </div>
+              )}
             </div>
           ) : tab === "db" ? (
             logs ? (
@@ -196,6 +206,15 @@ export function InspectorDrawer({
           )}
         </div>
       )}
+    </div>
+  );
+}
+
+function MetricPill({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-800/60">
+      <div className="text-[10px] text-slate-400">{label}</div>
+      <div className="font-mono text-xs font-semibold text-slate-800 dark:text-slate-100">{value}</div>
     </div>
   );
 }
