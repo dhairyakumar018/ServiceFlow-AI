@@ -32,6 +32,7 @@ def test_bilingual_confirmation_updates_details_and_keeps_slot(pg_session, clean
     assert visit is not None
 
     start = svc.start_run(pg_session, visit.id, event_id="bc:start")
+    svc.submit_response(pg_session, run_id=start.run_id, event_id="bc:lang", input_type="keypad", value="2")
     svc.submit_response(pg_session, run_id=start.run_id, event_id="bc:k1", input_type="keypad", value="1")
     res = svc.submit_response(
         pg_session,
@@ -56,6 +57,7 @@ def test_cancellation_releases_slot_and_waitlist_acceptance(pg_session, clean_mo
     orig_slot_id = get_active_schedule_entry(pg_session, visit.id).slot_id
 
     start = svc.start_run(pg_session, visit.id, event_id="wl:start")
+    svc.submit_response(pg_session, run_id=start.run_id, event_id="wl:lang", input_type="keypad", value="1")
     res = svc.submit_response(pg_session, run_id=start.run_id, event_id="wl:k2", input_type="keypad", value="2")
     assert res.decision["decision"] == "CANCEL_VISIT"
     assert res.waitlist_offer is not None
@@ -147,6 +149,7 @@ def test_duplicate_event_id_idempotency(pg_session, clean_mongo, temp_kb):
     svc = RunService(kb=temp_kb, mongo=clean_mongo, force_llm_mode="mock")
     visit = pg_session.scalar(select(Visit).order_by(Visit.id.asc()).limit(1))
     start = svc.start_run(pg_session, visit.id, event_id="dup:start")
+    svc.submit_response(pg_session, run_id=start.run_id, event_id="dup:lang", input_type="keypad", value="1")
 
     first = svc.submit_response(pg_session, run_id=start.run_id, event_id="dup:evt1", input_type="keypad", value="7")
     second = svc.submit_response(pg_session, run_id=start.run_id, event_id="dup:evt1", input_type="keypad", value="7")
@@ -177,12 +180,14 @@ def test_malformed_llm_output_and_timeout_escalate(pg_session, clean_mongo, temp
 
     svc_bad = RunService(kb=temp_kb, mongo=clean_mongo, llm_override=MalformedLLM(), force_llm_mode="live")
     r1 = svc_bad.start_run(pg_session, visit.id, event_id="bad:start")
+    svc_bad.submit_response(pg_session, run_id=r1.run_id, event_id="bad:lang", input_type="keypad", value="1")
     out1 = svc_bad.submit_response(pg_session, run_id=r1.run_id, event_id="bad:txt", input_type="text", value="Hello tomorrow")
     assert out1.human_handoff is True
     assert len(out1.errors) >= 1
 
     svc_to = RunService(kb=temp_kb, mongo=clean_mongo, llm_override=TimeoutLLM(), force_llm_mode="live")
     r2 = svc_to.start_run(pg_session, visit.id, event_id="to:start")
+    svc_to.submit_response(pg_session, run_id=r2.run_id, event_id="to:lang", input_type="keypad", value="1")
     out2 = svc_to.submit_response(pg_session, run_id=r2.run_id, event_id="to:txt", input_type="text", value="Hello tomorrow")
     assert out2.human_handoff is True
     assert any("TimeoutError" in e for e in out2.errors)

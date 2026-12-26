@@ -92,6 +92,9 @@ def run_validation_scenario(case_id: int) -> dict[str, Any]:
             tag = uuid.uuid4().hex[:8]
 
             run = service.start_run(db, visit_id=visit_id, event_id=f"lab-{case_id}-{tag}:start")
+            # Select English language first in LANGUAGE_SELECTION stage (1=English, never confirms!)
+            if case_id != 8:
+                service.submit_response(db, run_id=run.run_id, event_id=f"lab-{case_id}-{tag}:lang", input_type="keypad", value="1")
             if case_id == 1:
                 out = service.submit_response(db, run_id=run.run_id, event_id=f"lab-1-{tag}:k7", input_type="keypad", value="7")
                 passed = out.current_node == "retry" and out.retry_count == 1 and "1" in out.next_prompt and "2" in out.next_prompt and "3" in out.next_prompt

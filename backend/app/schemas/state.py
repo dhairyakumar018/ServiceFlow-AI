@@ -25,6 +25,11 @@ class AgentState(TypedDict, total=False):
     selected_slot_id: int | None
     initial_keypad_choice: str | None  # "confirm" | "cancel" | "reschedule" | None
 
+    # IVR stage separation (backend-owned, never inferred solely from raw digit)
+    ivr_state: str  # LANGUAGE_SELECTION | APPOINTMENT_SELECTION | DETAIL_COLLECTION | DECISION | CLOSING | ENDED | ERROR
+    selected_language: str | None  # "en" | "hi" | None
+    language_retry_count: int
+
     # Conversation & counters
     messages: list[dict[str, Any]]
     call_response: str | None

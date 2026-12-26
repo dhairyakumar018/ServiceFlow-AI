@@ -20,13 +20,20 @@ import {
   type TurnLatencyMetrics,
   type VisitItem,
 } from "../api";
-import { InspectorDrawer } from "../components/InspectorDrawer";
+import { InspectorDrawer, type VoiceDebugSnapshot } from "../components/InspectorDrawer";
 import { SmartphoneDialer } from "../components/SmartphoneDialer";
 import { InitialAvatar, StatusBadge } from "../components/StatusBadge";
 import { detectDisplayLanguage } from "../lib/audio";
 import { AudioPlaybackManager, base64ToBlob } from "../lib/audioManager";
-import { CALL_STATE_META, isCallActive, type CallLifecycleState } from "../lib/callMachine";
-import { ContinuousVoiceListener } from "../lib/vadListener";
+import {
+  AUDIO_STATE_LABELS,
+  IVR_STATE_LABELS,
+  isIvrInCall,
+  normalizeBackendIvrState,
+  type AudioActivityState,
+  type IvrWorkflowState,
+} from "../lib/callMachine";
+import { ContinuousVoiceListener, type MicDiagnostics } from "../lib/vadListener";
 
 export interface VoicePrefs {
   autoSpeak: boolean;
@@ -69,6 +76,8 @@ const FILTERS: Array<{ id: FilterKey; label: string }> = [
 const QUICK_INPUTS = [
   { label: "Confirm (EN)", text: "Yes, I will be home. AC not cooling, near Metro Gate 2." },
   { label: "Confirm (HI)", text: "हाँ, मैं घर पर रहूँगा। फ्रिज ठंडा नहीं कर रहा, SBI Bank के पास।" },
+  { label: "Problem only", text: "My AC is not cooling properly" },
+  { label: "Landmark only", text: "Near Metro Gate 2" },
   { label: "Contradiction", text: "Actually, I will not be home" },
   { label: "Vague time", text: "Come sometime after lunch, maybe" },
   { label: "Full slot (2 PM)", text: "Reschedule to 2 PM" },
@@ -89,6 +98,15 @@ const NODE_LABELS: Record<string, string> = {
   opt_out: "Consent / Opt-Out",
   handoff: "Human Escalation",
   persist: "Persistence Sync",
+};
+
+const DEFAULT_MIC_DIAG: MicDiagnostics = {
+  permission: "unknown",
+  trackStatus: "inactive",
+  deviceLabel: "Default",
+  recognitionActive: false,
+  sttLanguage: "en-IN",
+  lastError: null,
 };
 
 function formatDur(sec: number): string {
@@ -116,16 +134,27 @@ export function CallWorkspacePage({
   const [runsByVisit, setRunsByVisit] = useState<Record<number, RunState>>({});
   const [logs, setLogs] = useState<RunLogs | null>(null);
   const [lastMetrics, setLastMetrics] = useState<TurnLatencyMetrics | null>(null);
-  const [callState, setCallState] = useState<CallLifecycleState>("idle");
+
+  // Strictly separated IVR workflow state vs audio/mic activity state
+  const [ivrState, setIvrState] = useState<IvrWorkflowState>("IDLE");
+  const [audioState, setAudioState] = useState<AudioActivityState>("IDLE");
+  const [selectedLanguage, setSelectedLanguage] = useState<string | null>(null);
+
   const [durationSec, setDurationSec] = useState(0);
   const [lastKey, setLastKey] = useState<string | null>(null);
   const [textInput, setTextInput] = useState("");
   const [partialTranscript, setPartialTranscript] = useState("");
+  const [lastFinalTranscript, setLastFinalTranscript] = useState("");
+  const [lastBackendStatus, setLastBackendStatus] = useState("idle");
   const [error, setError] = useState<string | null>(null);
   const [speakerOn, setSpeakerOn] = useState(true);
   const [micLevel, setMicLevel] = useState(0);
+  const [micDiag, setMicDiag] = useState<MicDiagnostics>(DEFAULT_MIC_DIAG);
   const [audioProgress, setAudioProgress] = useState(0);
+  const [audioPlaybackStatus, setAudioPlaybackStatus] = useState("idle");
   const [playingMsgId, setPlayingMsgId] = useState<string | null>(null);
+  const [ttsMeta, setTtsMeta] = useState({ provider: "browser", model: "web-speech-synthesis", voice: "default" });
+  const [sttProviderActual, setSttProviderActual] = useState("browser");
   const [transportMode, setTransportMode] = useState<"ws" | "rest">("rest");
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [mobileInboxOpen, setMobileInboxOpen] = useState(false);
@@ -135,17 +164,26 @@ export function CallWorkspacePage({
   const audioMgrRef = useRef<AudioPlaybackManager>(new AudioPlaybackManager());
   const vadRef = useRef<ContinuousVoiceListener>(new ContinuousVoiceListener());
   const wsRef = useRef<WebSocket | null>(null);
-  const wsChunksRef = useRef<Record<string, { mime: string; chunks: string[]; provider: string; cached: boolean; latency: number }>>({});
-  const callStateRef = useRef<CallLifecycleState>("idle");
+  const wsChunksRef = useRef<
+    Record<string, { mime: string; chunks: string[]; provider: string; model: string; voice: string; cached: boolean; latency: number }>
+  >({});
+
+  // Refs prevent stale closures across async mic/WS/audio callbacks
+  const ivrStateRef = useRef<IvrWorkflowState>("IDLE");
+  const audioStateRef = useRef<AudioActivityState>("IDLE");
+  const selectedLangRef = useRef<string | null>(null);
   const runRef = useRef<RunState | null>(null);
   const prefsRef = useRef<VoicePrefs>(voicePrefs);
   const pendingEndAfterAudioRef = useRef(false);
+  const micStartedRef = useRef(false);
 
   const run = runsByVisit[selectedVisitId] || null;
   const activeVisit = visits.find((v) => v.id === selectedVisitId) || visits[0] || null;
-  const inCall = isCallActive(callState);
+  const inCall = isIvrInCall(ivrState);
 
-  callStateRef.current = callState;
+  ivrStateRef.current = ivrState;
+  audioStateRef.current = audioState;
+  selectedLangRef.current = selectedLanguage;
   runRef.current = run;
   prefsRef.current = voicePrefs;
 
@@ -153,7 +191,23 @@ export function CallWorkspacePage({
     if (initialVisitId) setSelectedVisitId(initialVisitId);
   }, [initialVisitId]);
 
-  // Sync audio manager settings
+  // Fetch actual backend-configured voice providers once for honest diagnostics
+  useEffect(() => {
+    api
+      .voiceProviders()
+      .then((info) => {
+        const activeTts = info.tts.providers.find((p) => p.id === info.tts.active_default);
+        setTtsMeta({
+          provider: info.tts.active_default || "browser",
+          model: activeTts?.model || "web-speech-synthesis",
+          voice: activeTts?.voices?.[0]?.id || "default",
+        });
+        setSttProviderActual(info.stt.active_default || "browser");
+      })
+      .catch(() => {});
+  }, []);
+
+  // Sync volume, speed, mute, and speaker settings
   useEffect(() => {
     const mgr = audioMgrRef.current;
     mgr.setVolume(voicePrefs.volume);
@@ -161,44 +215,62 @@ export function CallWorkspacePage({
     mgr.setSpeakerOn(speakerOn);
     mgr.setSpeed(voicePrefs.speed);
     if (inCall) {
-      vadRef.current.setPaused(voicePrefs.muted || callState === "on_hold" || callState === "ai_speaking" || callState === "processing");
+      const shouldPause =
+        voicePrefs.muted ||
+        audioState === "ON_HOLD" ||
+        (audioState === "SPEAKING" && !voicePrefs.allowBargeIn) ||
+        audioState === "PROCESSING";
+      vadRef.current.setPaused(shouldPause);
+      if (voicePrefs.muted && audioState === "LISTENING") {
+        setAudioState("MUTED");
+      } else if (!voicePrefs.muted && audioState === "MUTED" && voicePrefs.continuousListening) {
+        setAudioState("LISTENING");
+      }
     }
-  }, [voicePrefs.volume, voicePrefs.muted, voicePrefs.speed, speakerOn, inCall, callState]);
+  }, [voicePrefs.volume, voicePrefs.muted, voicePrefs.speed, voicePrefs.allowBargeIn, voicePrefs.continuousListening, speakerOn, inCall, audioState]);
 
-  // Wire audio playback lifecycle callbacks (turn-based echo prevention!)
+  // Wire centralized audio playback queue callbacks (turn-based echo prevention + safe auto-resume)
   useEffect(() => {
     const mgr = audioMgrRef.current;
     mgr.setCallbacks({
       onStart: (id) => {
         setPlayingMsgId(id);
-        // Pause microphone cleanly while AI speaks so it never transcribes itself
+        setAudioPlaybackStatus("playing");
         if (!prefsRef.current.allowBargeIn) {
           vadRef.current.setPaused(true);
         }
-        setCallState((prev) => (isCallActive(prev) ? "ai_speaking" : prev));
+        if (isIvrInCall(ivrStateRef.current)) {
+          setAudioState("SPEAKING");
+        }
       },
       onProgress: (p) => setAudioProgress(p),
-      onComplete: () => setPlayingMsgId(null),
+      onComplete: () => {
+        setPlayingMsgId(null);
+        setAudioPlaybackStatus("idle");
+      },
       onQueueEmpty: () => {
         setPlayingMsgId(null);
         setAudioProgress(0);
+        setAudioPlaybackStatus("idle");
         if (pendingEndAfterAudioRef.current) {
           pendingEndAfterAudioRef.current = false;
-          finalizeEndCall("ended");
+          finalizeEndCall("ENDED");
           return;
         }
-        if (isCallActive(callStateRef.current) && callStateRef.current !== "on_hold") {
-          if (prefsRef.current.muted) {
-            setCallState("muted");
-          } else if (prefsRef.current.continuousListening) {
-            setCallState("listening");
-            vadRef.current.setPaused(false);
-          } else {
-            setCallState("connected");
-          }
-        }
+        resumeListeningIfAllowed();
       },
-      onError: (msg) => setError(msg),
+      onError: (msg) => {
+        setError(msg);
+        setAudioPlaybackStatus("error");
+        setPlayingMsgId(null);
+        // Never leave the call stuck after a playback failure
+        if (pendingEndAfterAudioRef.current) {
+          pendingEndAfterAudioRef.current = false;
+          finalizeEndCall("ENDED");
+          return;
+        }
+        resumeListeningIfAllowed();
+      },
     });
 
     return () => {
@@ -208,16 +280,16 @@ export function CallWorkspacePage({
     };
   }, []);
 
-  // Active call duration timer
+  // Call duration timer
   useEffect(() => {
-    if (!inCall || callState === "on_hold") return;
+    if (!inCall || audioState === "ON_HOLD") return;
     const t = setInterval(() => setDurationSec((s) => s + 1), 1000);
     return () => clearInterval(t);
-  }, [inCall, callState]);
+  }, [inCall, audioState]);
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [run?.messages.length, partialTranscript, callState]);
+  }, [run?.messages.length, partialTranscript, audioState]);
 
   useEffect(() => {
     if (!run) {
@@ -242,9 +314,52 @@ export function CallWorkspacePage({
     });
   }, [visits, filter, search]);
 
-  function finalizeEndCall(nextState: CallLifecycleState = "ended") {
+  function resumeListeningIfAllowed() {
+    if (!isIvrInCall(ivrStateRef.current) || audioStateRef.current === "ON_HOLD") return;
+    if (prefsRef.current.muted) {
+      setAudioState("MUTED");
+      vadRef.current.setPaused(true);
+      return;
+    }
+    if (prefsRef.current.continuousListening) {
+      setAudioState("LISTENING");
+      if (micStartedRef.current) {
+        vadRef.current.setPaused(false);
+      } else {
+        void startMicIfEnabled(false);
+      }
+    } else {
+      setAudioState("IDLE");
+    }
+  }
+
+  function applyBackendState(state: RunState) {
+    setRunsByVisit((prev) => ({ ...prev, [state.visit_id]: state }));
+    runRef.current = state;
+    const nextIvr = normalizeBackendIvrState(state.ivr_state);
+    setIvrState(nextIvr);
+    ivrStateRef.current = nextIvr;
+
+    const nextLang = state.selected_language || null;
+    if (nextLang !== selectedLangRef.current) {
+      setSelectedLanguage(nextLang);
+      selectedLangRef.current = nextLang;
+      if (nextLang) {
+        vadRef.current.setLanguage(nextLang);
+      }
+    }
+
+    setLastBackendStatus(`${nextIvr} (${state.status})`);
+    if (["completed", "handoff_pending", "opted_out", "retry_pending"].includes(state.status)) {
+      pendingEndAfterAudioRef.current = true;
+    }
+    onDataChanged();
+  }
+
+  function finalizeEndCall(nextIvr: IvrWorkflowState = "ENDED", nextAudio: AudioActivityState = "IDLE") {
     audioMgrRef.current.stopAll();
     vadRef.current.stop();
+    micStartedRef.current = false;
     if (wsRef.current) {
       try {
         if (wsRef.current.readyState === WebSocket.OPEN) {
@@ -259,28 +374,43 @@ export function CallWorkspacePage({
     setPartialTranscript("");
     setMicLevel(0);
     setPlayingMsgId(null);
-    setCallState(nextState);
+    setAudioPlaybackStatus("stopped");
+    setIvrState(nextIvr);
+    ivrStateRef.current = nextIvr;
+    setAudioState(nextAudio);
+    audioStateRef.current = nextAudio;
   }
 
-  async function autoSpeakResponse(msgId: string, text: string, lang: string, preloadedBlob?: Blob | null) {
+  function resolveEffectiveVoiceLang(fallback?: string | null): string {
+    if (selectedLangRef.current === "hi") return "hi-IN";
+    if (selectedLangRef.current === "en") return "en-IN";
+    if (prefsRef.current.language && prefsRef.current.language !== "auto") return prefsRef.current.language;
+    if (fallback === "hi") return "hi-IN";
+    return "en-IN";
+  }
+
+  async function autoSpeakResponse(msgId: string, text: string, lang: string) {
     if (!prefsRef.current.autoSpeak || !text.trim()) {
       if (pendingEndAfterAudioRef.current) {
         pendingEndAfterAudioRef.current = false;
-        finalizeEndCall("ended");
+        finalizeEndCall("ENDED");
+      } else {
+        resumeListeningIfAllowed();
       }
-      return;
-    }
-    if (preloadedBlob) {
-      audioMgrRef.current.enqueue({ id: msgId, text, language: lang, audioBytes: preloadedBlob });
       return;
     }
     try {
       const tts = await api.voiceTTS({
         text,
         provider: prefsRef.current.ttsProvider,
-        language: prefsRef.current.language === "auto" ? lang : prefsRef.current.language,
+        language: selectedLangRef.current || prefsRef.current.language || lang,
         voice_id: prefsRef.current.voiceId || undefined,
         speed: prefsRef.current.speed,
+      });
+      setTtsMeta({
+        provider: tts.provider,
+        model: tts.model,
+        voice: tts.voice || "default",
       });
       setLastMetrics((prev) => ({
         stt_ms: prev?.stt_ms || 0,
@@ -290,7 +420,8 @@ export function CallWorkspacePage({
         tts_provider: tts.provider,
         cached: tts.cached,
       }));
-      const blob = tts.audio_base64 && !tts.fallback_to_browser ? base64ToBlob(tts.audio_base64, tts.mime_type) : null;
+      const blob =
+        tts.audio_base64 && !tts.fallback_to_browser ? base64ToBlob(tts.audio_base64, tts.mime_type) : null;
       audioMgrRef.current.enqueue({
         id: msgId,
         text: tts.spoken_text || text,
@@ -298,68 +429,84 @@ export function CallWorkspacePage({
         audioBytes: blob,
       });
     } catch {
-      // Graceful fallback to browser speech synthesis
+      setTtsMeta({ provider: "browser", model: "web-speech-synthesis (fallback)", voice: "default" });
       audioMgrRef.current.enqueue({ id: msgId, text, language: lang });
     }
   }
 
-  function startMicIfEnabled() {
+  async function startMicIfEnabled(startPaused: boolean) {
     if (!prefsRef.current.continuousListening) return;
     vadRef.current.setCallbacks({
       onLevel: (lvl) => setMicLevel(lvl),
+      onDiagnostics: (diag) => setMicDiag(diag),
       onSpeechStart: () => {
-        // Optional barge-in: if user speaks while AI is talking and enabled
         if (prefsRef.current.allowBargeIn && audioMgrRef.current.isPlaying()) {
           audioMgrRef.current.stopAll();
         }
-        if (isCallActive(callStateRef.current) && callStateRef.current !== "on_hold") {
-          setCallState("customer_speaking");
+        if (isIvrInCall(ivrStateRef.current) && audioStateRef.current !== "ON_HOLD" && audioStateRef.current !== "PROCESSING") {
+          setAudioState("CUSTOMER_SPEAKING");
         }
       },
       onSpeechEnd: () => {
-        if (callStateRef.current === "customer_speaking") {
-          setCallState("listening");
+        if (audioStateRef.current === "CUSTOMER_SPEAKING") {
+          setAudioState("TRANSCRIBING");
         }
       },
-      onPartialTranscript: (txt) => setPartialTranscript(txt),
+      onPartialTranscript: (txt) => {
+        setPartialTranscript(txt);
+        if (isIvrInCall(ivrStateRef.current) && audioStateRef.current !== "PROCESSING") {
+          setAudioState("CUSTOMER_SPEAKING");
+        }
+      },
       onFinalTranscript: (txt) => {
+        const cleaned = txt.trim();
         setPartialTranscript("");
-        if (txt.trim() && runRef.current && callStateRef.current !== "processing") {
-          void sendCustomerText(txt.trim());
+        if (!cleaned) return;
+        setLastFinalTranscript(cleaned);
+        if (runRef.current && isIvrInCall(ivrStateRef.current) && audioStateRef.current !== "PROCESSING") {
+          void sendCustomerText(cleaned);
         }
       },
-      onError: (msg) => setError(msg),
+      onError: (msg) => {
+        setError(msg);
+        setAudioState("ERROR");
+      },
     });
-    void vadRef.current.start(
+    const ok = await vadRef.current.start(
       {
         deviceId: prefsRef.current.micDeviceId || undefined,
         silenceMs: prefsRef.current.silenceMs,
         energyThreshold: prefsRef.current.energyThreshold,
-        language:
-          prefsRef.current.language !== "auto"
-            ? prefsRef.current.language
-            : activeVisit?.language === "hi"
-            ? "hi-IN"
-            : "en-IN",
+        language: resolveEffectiveVoiceLang(null),
       },
-      false // Browser SpeechRecognition continuous fallback works reliably everywhere with zero paid STT keys
+      false,
+      startPaused
     );
+    micStartedRef.current = ok;
+    if (ok && !startPaused && isIvrInCall(ivrStateRef.current) && !prefsRef.current.muted) {
+      setAudioState("LISTENING");
+    }
   }
 
   function selectVisit(vid: number) {
-    finalizeEndCall("idle");
+    finalizeEndCall("IDLE", "IDLE");
     setSelectedVisitId(vid);
     setError(null);
     setLastKey(null);
+    setSelectedLanguage(null);
+    selectedLangRef.current = null;
+    setLastFinalTranscript("");
     setMobileInboxOpen(false);
     const existing = runsByVisit[vid];
     if (existing) {
-      // Never auto-replay historical messages when switching customers
       audioMgrRef.current.markHistoricalAsPlayed(existing.messages.map((_, i) => `${existing.run_id}:m${i + 1}`));
-      setCallState(existing.status === "retry_pending" ? "no_answer" : "ended");
+      setIvrState(normalizeBackendIvrState(existing.ivr_state));
+      setSelectedLanguage(existing.selected_language || null);
+      setAudioState(existing.status === "retry_pending" ? "NO_ANSWER" : "IDLE");
     } else {
       setDurationSec(0);
-      setCallState("idle");
+      setIvrState("IDLE");
+      setAudioState("IDLE");
     }
   }
 
@@ -397,33 +544,39 @@ export function CallWorkspacePage({
           try {
             const msg = JSON.parse(evt.data);
             if (msg.event === "call.ringing") {
-              setCallState("ringing");
+              setIvrState("RINGING");
             } else if (msg.event === "call.connected") {
-              setCallState("connected");
-              startMicIfEnabled();
+              setIvrState("LANGUAGE_SELECTION");
+              ivrStateRef.current = "LANGUAGE_SELECTION";
+              // Start mic paused if greeting is about to play automatically
+              void startMicIfEnabled(prefsRef.current.autoSpeak);
             } else if (msg.event === "agent.processing") {
-              setCallState("processing");
+              setAudioState("PROCESSING");
+              vadRef.current.setPaused(true);
             } else if (msg.event === "agent.response") {
               const state = msg.state as RunState;
-              setRunsByVisit((prev) => ({ ...prev, [state.visit_id]: state }));
+              applyBackendState(state);
               if (msg.metrics) setLastMetrics(msg.metrics);
-              onDataChanged();
-              if (["completed", "handoff_pending", "opted_out", "retry_pending"].includes(state.status)) {
-                pendingEndAfterAudioRef.current = true;
-              }
-              // Auto-speak immediately if REST fallback hasn't already queued it
-              if (state.next_prompt && prefsRef.current.ttsProvider === "browser") {
-                audioMgrRef.current.enqueue({
-                  id: msg.message_id,
-                  text: state.next_prompt,
-                  language: activeVisit?.language || "en",
-                });
+              if (!prefsRef.current.autoSpeak) {
+                if (pendingEndAfterAudioRef.current) {
+                  pendingEndAfterAudioRef.current = false;
+                  finalizeEndCall("ENDED");
+                } else {
+                  resumeListeningIfAllowed();
+                }
               }
             } else if (msg.event === "audio.started") {
+              setTtsMeta({
+                provider: msg.provider || "browser",
+                model: msg.model || "web-speech-synthesis",
+                voice: msg.voice || "default",
+              });
               wsChunksRef.current[msg.message_id] = {
                 mime: msg.mime_type || "audio/mpeg",
                 chunks: [],
                 provider: msg.provider,
+                model: msg.model || "",
+                voice: msg.voice || "",
                 cached: Boolean(msg.cached),
                 latency: Number(msg.latency_ms || 0),
               };
@@ -439,7 +592,7 @@ export function CallWorkspacePage({
                 audioMgrRef.current.enqueue({
                   id: msg.message_id,
                   text: msg.spoken_text,
-                  language: activeVisit?.language || "en",
+                  language: resolveEffectiveVoiceLang(null),
                 });
               }
             } else if (msg.event === "audio.chunk") {
@@ -457,14 +610,14 @@ export function CallWorkspacePage({
                 audioMgrRef.current.enqueue({
                   id: msg.message_id,
                   text: runRef.current?.next_prompt || "",
-                  language: activeVisit?.language || "en",
+                  language: resolveEffectiveVoiceLang(null),
                   audioBytes: blob,
                 });
               }
               delete wsChunksRef.current[msg.message_id];
             } else if (msg.event === "call.error") {
               setError(msg.detail || "Call session error");
-              setCallState("error");
+              setAudioState("ERROR");
             }
           } catch {
             /* ignore malformed frame */
@@ -488,40 +641,41 @@ export function CallWorkspacePage({
 
   async function startCall() {
     if (!activeVisit) return;
-    // 1. Unlock browser autoplay inside direct user click gesture
     audioMgrRef.current.unlock();
     audioMgrRef.current.stopAll();
     pendingEndAfterAudioRef.current = false;
     setError(null);
     setLastKey(null);
+    setSelectedLanguage(null);
+    selectedLangRef.current = null;
     setPartialTranscript("");
+    setLastFinalTranscript("");
     setDurationSec(0);
-    setCallState("ringing");
+    setIvrState("RINGING");
+    ivrStateRef.current = "RINGING";
+    setAudioState("IDLE");
+    audioStateRef.current = "IDLE";
 
-    // Try real-time WebSocket transport first; seamlessly fall back to REST if WS blocked
     const wsOk = await attachWebSocket(activeVisit.id);
     if (wsOk) return;
 
     setTransportMode("rest");
-    setCallState("connecting");
+    setIvrState("CONNECTING");
     try {
       const t0 = performance.now();
       const state = await api.startRun(activeVisit.id);
       const agentMs = Math.round(performance.now() - t0);
       setLastMetrics({ stt_ms: 0, agent_ms: agentMs, tts_ms: 0, total_ms: agentMs });
-      setRunsByVisit((prev) => ({ ...prev, [activeVisit.id]: state }));
-      onDataChanged();
+      applyBackendState(state);
 
-      if (state.status === "opted_out") {
-        pendingEndAfterAudioRef.current = true;
-      } else {
-        setCallState("connected");
-        startMicIfEnabled();
+      if (state.status !== "opted_out") {
+        void startMicIfEnabled(prefsRef.current.autoSpeak);
       }
-      await autoSpeakResponse(`${state.run_id}:m${state.messages.length}`, state.next_prompt, activeVisit.language);
+      await autoSpeakResponse(`${state.run_id}:m${state.messages.length}`, state.next_prompt, "en-IN");
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Failed to start call");
-      setCallState("error");
+      setIvrState("ERROR");
+      setAudioState("ERROR");
     }
   }
 
@@ -529,9 +683,10 @@ export function CallWorkspacePage({
     if (!run || !activeVisit) return;
     audioMgrRef.current.unlock();
     audioMgrRef.current.stopAll();
+    vadRef.current.setPaused(true);
     setError(null);
     setLastKey(digit);
-    setCallState("processing");
+    setAudioState("PROCESSING");
 
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(
@@ -542,7 +697,7 @@ export function CallWorkspacePage({
           demo_live_key: getOperatorHeader("live") || undefined,
           voice: {
             tts_provider: prefsRef.current.ttsProvider,
-            language: prefsRef.current.language,
+            language: selectedLangRef.current || prefsRef.current.language,
             voice_id: prefsRef.current.voiceId || undefined,
             speed: prefsRef.current.speed,
           },
@@ -556,55 +711,58 @@ export function CallWorkspacePage({
       const state = await api.submitResponse(run.run_id, { input_type: "keypad", value: digit });
       const agentMs = Math.round(performance.now() - t0);
       setLastMetrics({ stt_ms: 0, agent_ms: agentMs, tts_ms: 0, total_ms: agentMs });
-      setRunsByVisit((prev) => ({ ...prev, [activeVisit.id]: state }));
-      onDataChanged();
-      if (["completed", "handoff_pending", "opted_out"].includes(state.status)) {
-        pendingEndAfterAudioRef.current = true;
-      }
-      await autoSpeakResponse(`${state.run_id}:m${state.messages.length}`, state.next_prompt, activeVisit.language);
+      applyBackendState(state);
+      await autoSpeakResponse(
+        `${state.run_id}:m${state.messages.length}`,
+        state.next_prompt,
+        resolveEffectiveVoiceLang(state.selected_language)
+      );
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Failed to send keypad input");
-      setCallState("error");
+      setAudioState("ERROR");
     }
   }
 
   async function handleNoAnswer() {
     if (!activeVisit) return;
-    finalizeEndCall("processing");
+    finalizeEndCall("ENDED", "PROCESSING");
     setError(null);
     try {
       const current = run || (await api.startRun(activeVisit.id));
       const state = await api.submitResponse(current.run_id, { input_type: "no_answer" });
-      setRunsByVisit((prev) => ({ ...prev, [activeVisit.id]: state }));
-      setCallState("no_answer");
-      onDataChanged();
+      applyBackendState(state);
+      setIvrState("ENDED");
+      setAudioState("NO_ANSWER");
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Failed to record no answer");
-      setCallState("error");
+      setIvrState("ERROR");
+      setAudioState("ERROR");
     }
   }
 
   async function sendCustomerText(custom?: string) {
-    if (!run || !activeVisit) return;
+    if (!runRef.current || !activeVisit) return;
     const msg = (custom ?? textInput).trim();
     if (!msg) return;
     audioMgrRef.current.unlock();
     audioMgrRef.current.stopAll();
+    vadRef.current.setPaused(true);
     setError(null);
     setPartialTranscript("");
-    setCallState("processing");
+    setLastFinalTranscript(msg);
+    setAudioState("PROCESSING");
     if (!custom) setTextInput("");
 
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(
         JSON.stringify({
           action: "transcript",
-          run_id: run.run_id,
+          run_id: runRef.current.run_id,
           text: msg,
           demo_live_key: getOperatorHeader("live") || undefined,
           voice: {
             tts_provider: prefsRef.current.ttsProvider,
-            language: prefsRef.current.language,
+            language: selectedLangRef.current || prefsRef.current.language,
             voice_id: prefsRef.current.voiceId || undefined,
             speed: prefsRef.current.speed,
           },
@@ -615,46 +773,49 @@ export function CallWorkspacePage({
 
     try {
       const t0 = performance.now();
-      const state = await api.submitResponse(run.run_id, { input_type: "text", value: msg });
+      const state = await api.submitResponse(runRef.current.run_id, { input_type: "text", value: msg });
       const agentMs = Math.round(performance.now() - t0);
       setLastMetrics({ stt_ms: 0, agent_ms: agentMs, tts_ms: 0, total_ms: agentMs });
-      setRunsByVisit((prev) => ({ ...prev, [activeVisit.id]: state }));
-      onDataChanged();
-      if (["completed", "handoff_pending", "opted_out"].includes(state.status)) {
-        pendingEndAfterAudioRef.current = true;
-      }
-      await autoSpeakResponse(`${state.run_id}:m${state.messages.length}`, state.next_prompt, activeVisit.language);
+      applyBackendState(state);
+      await autoSpeakResponse(
+        `${state.run_id}:m${state.messages.length}`,
+        state.next_prompt,
+        resolveEffectiveVoiceLang(state.selected_language)
+      );
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Failed to send message");
-      setCallState("error");
+      setAudioState("ERROR");
     }
   }
 
   async function handleAcceptSlot(slotId: number) {
     if (!run || !activeVisit) return;
     audioMgrRef.current.unlock();
+    vadRef.current.setPaused(true);
     setError(null);
-    setCallState("processing");
+    setAudioState("PROCESSING");
     try {
       const state = await api.submitResponse(run.run_id, { input_type: "accept_slot", slot_id: slotId });
-      setRunsByVisit((prev) => ({ ...prev, [activeVisit.id]: state }));
-      onDataChanged();
+      applyBackendState(state);
       pendingEndAfterAudioRef.current = true;
-      await autoSpeakResponse(`${state.run_id}:m${state.messages.length}`, state.next_prompt, activeVisit.language);
+      await autoSpeakResponse(
+        `${state.run_id}:m${state.messages.length}`,
+        state.next_prompt,
+        resolveEffectiveVoiceLang(state.selected_language)
+      );
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Failed to accept slot");
-      setCallState("error");
+      setAudioState("ERROR");
     }
   }
 
   function toggleHold() {
-    if (callState === "on_hold") {
-      setCallState(voicePrefs.muted ? "muted" : "listening");
-      vadRef.current.setPaused(voicePrefs.muted);
+    if (audioState === "ON_HOLD") {
+      resumeListeningIfAllowed();
     } else {
       audioMgrRef.current.stopAll();
       vadRef.current.setPaused(true);
-      setCallState("on_hold");
+      setAudioState("ON_HOLD");
     }
   }
 
@@ -668,13 +829,29 @@ export function CallWorkspacePage({
     audioMgrRef.current.enqueue({
       id: msgId,
       text,
-      language: activeVisit?.language || "en",
+      language: resolveEffectiveVoiceLang(selectedLanguage),
       isReplay: true,
     });
   }
 
   const slotLabel = activeVisit?.slot ? `${activeVisit.slot.start_time}–${activeVisit.slot.end_time}` : "No active slot";
-  const meta = CALL_STATE_META[callState];
+
+  const voiceDebug: VoiceDebugSnapshot = {
+    sessionId: run?.run_id || getDemoSessionId(),
+    ivrState,
+    audioState,
+    selectedLanguage,
+    mic: micDiag,
+    micLevel,
+    lastPartial: partialTranscript,
+    lastFinal: lastFinalTranscript,
+    lastBackendStatus,
+    ttsProvider: ttsMeta.provider,
+    ttsModel: ttsMeta.model,
+    ttsVoice: ttsMeta.voice,
+    sttProvider: sttProviderActual,
+    audioPlaybackStatus,
+  };
 
   const inboxContent = (
     <div className="flex h-full flex-col bg-white dark:bg-slate-900">
@@ -754,7 +931,10 @@ export function CallWorkspacePage({
     customerName: activeVisit?.customer_name || "Customer",
     appliance: activeVisit?.appliance || "appliance",
     slotLabel,
-    callState,
+    ivrState,
+    audioState,
+    selectedLanguage,
+    micPermission: micDiag.permission,
     durationSec,
     muted: voicePrefs.muted,
     speakerOn,
@@ -765,9 +945,12 @@ export function CallWorkspacePage({
     errorText: error,
     lastKey,
     onStartCall: startCall,
-    onSimulateIncoming: () => setCallState("incoming"),
+    onSimulateIncoming: () => {
+      setIvrState("RINGING");
+      setAudioState("IDLE");
+    },
     onAnswerIncoming: startCall,
-    onEndCall: () => finalizeEndCall("ended"),
+    onEndCall: () => finalizeEndCall("ENDED"),
     onKeypadPress: handleKeypad,
     onNoAnswer: handleNoAnswer,
     onToggleMute,
@@ -805,14 +988,17 @@ export function CallWorkspacePage({
                 <h2 className="truncate text-sm font-semibold text-slate-900 dark:text-white">
                   {activeVisit?.customer_name || "Select a customer"}
                 </h2>
+                <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 dark:bg-blue-950/60 dark:text-blue-300">
+                  {IVR_STATE_LABELS[ivrState]}
+                </span>
                 <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                  {meta.shortLabel}
+                  {AUDIO_STATE_LABELS[audioState]}
                 </span>
                 {activeVisit?.do_not_call && <StatusBadge value="opted_out" />}
               </div>
               <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
                 {activeVisit
-                  ? `${activeVisit.appliance.replace(/_/g, " ")} · ${activeVisit.slot?.technician || "Unassigned"} (${slotLabel}) · ${transportMode.toUpperCase()}`
+                  ? `${activeVisit.appliance.replace(/_/g, " ")} · ${activeVisit.slot?.technician || "Unassigned"} (${slotLabel}) · ${transportMode.toUpperCase()}${selectedLanguage ? ` · ${selectedLanguage.toUpperCase()}` : ""}`
                   : "—"}
               </p>
             </div>
@@ -858,7 +1044,7 @@ export function CallWorkspacePage({
                 Ready for a simulated voice call with {activeVisit?.customer_name}
               </h3>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                Click the green Call button (or Start Call). Audio unlocks automatically, the AI speaks its greeting aloud, and continuous hands-free listening begins once the greeting finishes.
+                Press Call to hear the bilingual greeting (1 for English, 2 for Hindi). Once you choose a language, continuous hands-free microphone listening begins automatically after every AI response.
               </p>
             </div>
           ) : (
@@ -962,7 +1148,7 @@ export function CallWorkspacePage({
                 </div>
               )}
 
-              {callState === "processing" && (
+              {audioState === "PROCESSING" && (
                 <div className="flex justify-start">
                   <div className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
                     <span className="h-1.5 w-1.5 rounded-full bg-blue-500 animate-bounce" />
@@ -977,13 +1163,31 @@ export function CallWorkspacePage({
           )}
         </div>
 
-        {/* Manual text fallback composer */}
+        {/* Manual text fallback & context-aware quick buttons */}
         <div className="border-t border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
           <div className="mb-2 flex gap-1.5 overflow-x-auto pb-0.5">
+            {ivrState === "LANGUAGE_SELECTION" && (
+              <>
+                <button
+                  disabled={!run || audioState === "PROCESSING"}
+                  onClick={() => handleKeypad("1")}
+                  className="whitespace-nowrap rounded-full border border-blue-400 bg-blue-50 px-2.5 py-0.5 text-[11px] font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-40 dark:bg-blue-950/60 dark:text-blue-200"
+                >
+                  1 — English
+                </button>
+                <button
+                  disabled={!run || audioState === "PROCESSING"}
+                  onClick={() => handleKeypad("2")}
+                  className="whitespace-nowrap rounded-full border border-blue-400 bg-blue-50 px-2.5 py-0.5 text-[11px] font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-40 dark:bg-blue-950/60 dark:text-blue-200"
+                >
+                  2 — हिंदी (Hindi)
+                </button>
+              </>
+            )}
             {QUICK_INPUTS.map((q) => (
               <button
                 key={q.label}
-                disabled={!run || callState === "processing"}
+                disabled={!run || audioState === "PROCESSING"}
                 onClick={() => sendCustomerText(q.text)}
                 className="whitespace-nowrap rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] text-slate-600 hover:border-blue-400 hover:text-blue-700 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
               >
@@ -997,11 +1201,13 @@ export function CallWorkspacePage({
               onChange={(e) => setTextInput(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && sendCustomerText()}
               placeholder={
-                callState === "listening"
+                audioState === "LISTENING"
                   ? "Hands-free mic listening… or type fallback here"
+                  : ivrState === "LANGUAGE_SELECTION"
+                  ? "Say or type English / Hindi (or press 1 / 2)…"
                   : "Type English, Hindi (देवनागरी), or Hinglish fallback…"
               }
-              disabled={!run || callState === "processing"}
+              disabled={!run || audioState === "PROCESSING"}
               className="flex-1 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm focus:border-blue-500 focus:bg-white focus:outline-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
             />
             <button
@@ -1011,7 +1217,7 @@ export function CallWorkspacePage({
               className={`rounded-md border p-2 transition-colors disabled:opacity-40 ${
                 voicePrefs.muted
                   ? "border-amber-400 bg-amber-50 text-amber-700 dark:bg-amber-950/50"
-                  : callState === "listening" || callState === "customer_speaking"
+                  : audioState === "LISTENING" || audioState === "CUSTOMER_SPEAKING"
                   ? "border-emerald-400 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50"
                   : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
               }`}
@@ -1020,7 +1226,7 @@ export function CallWorkspacePage({
             </button>
             <button
               onClick={() => sendCustomerText()}
-              disabled={!run || !textInput.trim() || callState === "processing"}
+              disabled={!run || !textInput.trim() || audioState === "PROCESSING"}
               className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-40"
             >
               <Send className="h-4 w-4" /> Send
@@ -1032,6 +1238,7 @@ export function CallWorkspacePage({
           run={run}
           logs={logs}
           metrics={lastMetrics}
+          voiceDebug={voiceDebug}
           open={inspectorOpen}
           onToggle={() => setInspectorOpen((o) => !o)}
         />

@@ -267,6 +267,8 @@ class RunStateResponse(BaseModel):
     customer_name: str
     status: str
     current_node: str
+    ivr_state: str = "LANGUAGE_SELECTION"
+    selected_language: str | None = None
     next_prompt: str
     retry_count: int
     clarification_count: int

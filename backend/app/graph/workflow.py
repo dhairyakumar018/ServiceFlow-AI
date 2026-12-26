@@ -9,9 +9,14 @@ from sqlalchemy.orm import Session
 
 from backend.app.agents.calling_agent import (
     CALLING_OPENING_PROMPT,
+    LANGUAGE_SELECTION_PROMPT,
     build_message,
+    format_closing_note,
+    format_landmark_question,
     format_no_answer_reply,
+    get_appointment_prompt,
     parse_keypad_response,
+    parse_language_selection,
 )
 from backend.app.agents.decision_agent import execute_decision
 from backend.app.agents.detail_agent import extract_details_with_retries
@@ -72,6 +77,7 @@ def build_serviceflow_graph(
             reply = "Customer has opted out (do_not_call=true). Outbound call suppressed; existing booking unchanged."
             return {
                 "current_node": "calling",
+                "ivr_state": "ENDED",
                 "status": "opted_out",
                 "route": "opt_out",
                 "next_prompt": reply,
@@ -85,10 +91,13 @@ def build_serviceflow_graph(
             }
         return {
             "current_node": "calling",
+            "ivr_state": "LANGUAGE_SELECTION",
+            "selected_language": None,
+            "language_retry_count": 0,
             "status": "awaiting_input",
             "route": "await",
-            "next_prompt": CALLING_OPENING_PROMPT,
-            "messages": _append_msg(state, "assistant", CALLING_OPENING_PROMPT, "calling"),
+            "next_prompt": LANGUAGE_SELECTION_PROMPT,
+            "messages": _append_msg(state, "assistant", LANGUAGE_SELECTION_PROMPT, "calling"),
         }
 
     def route_after_calling(state: AgentState) -> str:
@@ -101,15 +110,146 @@ def build_serviceflow_graph(
         raw = (state.get("raw_input") or "").strip()
         event_id = state["event_id"]
         attempt = int(state.get("retry_count", 0)) + 1
+        ivr_state = state.get("ivr_state") or "APPOINTMENT_SELECTION"
+        selected_lang = state.get("selected_language")
 
         if state.get("do_not_call"):
             reply = "Calls are suppressed for this customer due to opt-out preference."
             return {
                 "current_node": "validation",
+                "ivr_state": "ENDED",
                 "route": "opt_out_done",
                 "status": "opted_out",
                 "next_prompt": reply,
                 "messages": _append_msg(state, "system", reply, "validation"),
+            }
+
+        # SAFETY & OPT-OUT ALWAYS TAKE PRIORITY AT ANY IVR STAGE (even LANGUAGE_SELECTION)
+        if input_type == "text" and raw:
+            if detect_safety_hazard(raw):
+                record_call_response(
+                    db, visit_id=state["visit_id"], run_id=state["run_id"],
+                    event_id=event_id, attempt=attempt, input_type="text",
+                    response=raw, outcome="safety_hazard",
+                )
+                return {
+                    "current_node": "validation",
+                    "ivr_state": "DECISION",
+                    "call_response": "safety_hazard",
+                    "safety_triggered": True,
+                    "human_handoff": True,
+                    "handoff_priority": HandoffPriority.critical.value,
+                    "handoff_reason": "Urgent safety hazard reported (burning smell / smoke / spark).",
+                    "route": "detail",
+                    "messages": _append_msg(state, "user", raw, "validation"),
+                }
+            if detect_opt_out(raw):
+                record_call_response(
+                    db, visit_id=state["visit_id"], run_id=state["run_id"],
+                    event_id=event_id, attempt=attempt, input_type="text",
+                    response=raw, outcome="opt_out",
+                )
+                return {
+                    "current_node": "validation",
+                    "ivr_state": "ENDED",
+                    "call_response": "opt_out",
+                    "do_not_call": True,
+                    "route": "opt_out",
+                    "messages": _append_msg(state, "user", raw, "validation"),
+                }
+            if detect_prompt_injection(raw):
+                record_call_response(
+                    db, visit_id=state["visit_id"], run_id=state["run_id"],
+                    event_id=event_id, attempt=attempt, input_type="text",
+                    response=raw, outcome="prompt_injection",
+                )
+                return {
+                    "current_node": "validation",
+                    "ivr_state": "ENDED",
+                    "call_response": "prompt_injection",
+                    "human_handoff": True,
+                    "handoff_priority": HandoffPriority.high.value,
+                    "handoff_reason": "Potential prompt injection detected; refused rule override and escalated.",
+                    "route": "handoff",
+                    "next_prompt": (
+                        "I cannot change system pricing, safety, or scheduling rules from a message. "
+                        "I have routed your request to a human agent."
+                    ),
+                    "messages": _append_msg(state, "user", raw, "validation"),
+                }
+
+        # STAGE 1: LANGUAGE_SELECTION — 1=English, 2=Hindi (NEVER confirms/cancels appointments!)
+        if ivr_state == "LANGUAGE_SELECTION" and input_type in ("keypad", "text", "no_answer"):
+            if input_type == "no_answer":
+                record_call_response(
+                    db, visit_id=state["visit_id"], run_id=state["run_id"],
+                    event_id=event_id, attempt=attempt, input_type="no_answer",
+                    response="NO_ANSWER", outcome="no_answer",
+                )
+                return {
+                    "current_node": "validation",
+                    "ivr_state": "LANGUAGE_SELECTION",
+                    "call_response": "no_answer",
+                    "route": "retry",
+                    "messages": _append_msg(state, "system", "[No answer during language selection]", "validation"),
+                }
+
+            chosen_lang, lang_reply = parse_language_selection(input_type, raw)
+            record_call_response(
+                db, visit_id=state["visit_id"], run_id=state["run_id"],
+                event_id=event_id, attempt=attempt, input_type=input_type,
+                response=raw or "(empty)",
+                outcome=f"language_{chosen_lang}" if chosen_lang else "language_invalid",
+            )
+            user_label = f"Pressed {raw}" if input_type == "keypad" else raw
+            msgs = _append_msg(state, "user", user_label, "validation")
+
+            if chosen_lang in ("en", "hi"):
+                return {
+                    "current_node": "validation",
+                    "ivr_state": "APPOINTMENT_SELECTION",
+                    "selected_language": chosen_lang,
+                    "customer_language": chosen_lang,
+                    "call_response": f"lang:{chosen_lang}",
+                    "status": "awaiting_input",
+                    "route": "persist",
+                    "next_prompt": lang_reply,
+                    "messages": msgs + [build_message("assistant", lang_reply, "calling")],
+                }
+
+            lang_retries = int(state.get("language_retry_count", 0)) + 1
+            if lang_retries > settings.max_call_retries:
+                reason = f"Language selection failed after {lang_retries} attempts; retaining booking and routing to human."
+                reply = (
+                    "We could not select a language after multiple tries. Keeping your booking safe "
+                    "and routing to our support team."
+                )
+                return {
+                    "current_node": "validation",
+                    "ivr_state": "ENDED",
+                    "language_retry_count": lang_retries,
+                    "human_handoff": True,
+                    "handoff_reason": reason,
+                    "handoff_priority": HandoffPriority.normal.value,
+                    "next_prompt": reply,
+                    "decision": {
+                        "visit_id": state["visit_id"],
+                        "decision": DecisionCode.ESCALATE_HUMAN.value,
+                        "reason": reason,
+                        "human_handoff": True,
+                    },
+                    "route": "handoff",
+                    "messages": msgs + [build_message("assistant", reply, "retry")],
+                }
+
+            return {
+                "current_node": "validation",
+                "ivr_state": "LANGUAGE_SELECTION",
+                "language_retry_count": lang_retries,
+                "status": "awaiting_input",
+                "next_prompt": lang_reply,
+                "route": "persist",
+                "messages": msgs + [build_message("assistant", lang_reply, "retry")],
             }
 
         # Accept explicitly chosen slot from Case 5 alternative offers
@@ -160,9 +300,9 @@ def build_serviceflow_graph(
                 "messages": _append_msg(state, "system", "[No answer from customer]", "validation"),
             }
 
-        # Keypad response (1 / 2 / 3 / invalid like 7)
+        # Keypad response (1 / 2 / 3 / invalid like 7) — ONLY inside APPOINTMENT_SELECTION context
         if input_type == "keypad":
-            outcome, reply = parse_keypad_response(raw)
+            outcome, reply = parse_keypad_response(raw, lang=selected_lang)
             record_call_response(
                 db,
                 visit_id=state["visit_id"],
@@ -177,6 +317,7 @@ def build_serviceflow_graph(
             if outcome == "invalid_key":
                 return {
                     "current_node": "validation",
+                    "ivr_state": "APPOINTMENT_SELECTION",
                     "call_response": f"invalid:{raw}",
                     "route": "retry",
                     "next_prompt": reply,
@@ -185,15 +326,17 @@ def build_serviceflow_graph(
             if outcome == "cancel":
                 return {
                     "current_node": "validation",
+                    "ivr_state": "DECISION",
                     "call_response": "cancel",
                     "initial_keypad_choice": "cancel",
                     "route": "decision",
                     "next_prompt": reply,
                     "messages": msgs + [build_message("assistant", reply, "validation")],
                 }
-            # 1 (confirm) or 3 (reschedule) -> follow up via Detail agent
+            # 1 (confirm) or 3 (reschedule) -> move cleanly to DETAIL_COLLECTION
             return {
                 "current_node": "validation",
+                "ivr_state": "DETAIL_COLLECTION",
                 "call_response": outcome,
                 "initial_keypad_choice": outcome,
                 "route": "await_details",
@@ -214,41 +357,6 @@ def build_serviceflow_graph(
             outcome="text_received",
         )
         msgs = _append_msg(state, "user", raw, "validation")
-
-        # Fast-path deterministic checks before LLM call for safety & opt-out
-        if detect_safety_hazard(raw):
-            return {
-                "current_node": "validation",
-                "call_response": "safety_hazard",
-                "safety_triggered": True,
-                "human_handoff": True,
-                "handoff_priority": HandoffPriority.critical.value,
-                "handoff_reason": "Urgent safety hazard reported (burning smell / smoke / spark).",
-                "route": "detail",
-                "messages": msgs,
-            }
-        if detect_opt_out(raw):
-            return {
-                "current_node": "validation",
-                "call_response": "opt_out",
-                "do_not_call": True,
-                "route": "opt_out",
-                "messages": msgs,
-            }
-        if detect_prompt_injection(raw):
-            return {
-                "current_node": "validation",
-                "call_response": "prompt_injection",
-                "human_handoff": True,
-                "handoff_priority": HandoffPriority.high.value,
-                "handoff_reason": "Potential prompt injection detected; refused rule override and escalated.",
-                "route": "handoff",
-                "next_prompt": (
-                    "I cannot change system pricing, safety, or scheduling rules from a message. "
-                    "I have routed your request to a human agent."
-                ),
-                "messages": msgs,
-            }
 
         return {
             "current_node": "validation",
@@ -280,10 +388,11 @@ def build_serviceflow_graph(
                 max_retries=settings.max_call_retries,
             )
             new_retry = int(state.get("retry_count", 0)) + 1
-            reply = format_no_answer_reply(new_retry, settings.max_call_retries)
+            reply = format_no_answer_reply(new_retry, settings.max_call_retries, lang=state.get("selected_language"))
             status = "handoff_pending" if res.human_handoff else "retry_pending"
             return {
                 "current_node": "retry",
+                "ivr_state": "ENDED",
                 "retry_count": new_retry,
                 "status": status,
                 "next_prompt": reply,
@@ -347,6 +456,7 @@ def build_serviceflow_graph(
         )
         return {
             "current_node": "opt_out",
+            "ivr_state": "ENDED",
             "do_not_call": True,
             "status": "opted_out",
             "next_prompt": reply,
@@ -396,6 +506,13 @@ def build_serviceflow_graph(
             route = "rag"
         elif merged.get("intent") in ("cancel", "reschedule", "confirm"):
             route = "decision"
+        elif (
+            state.get("initial_keypad_choice") == "confirm"
+            and merged.get("availability") != "unavailable"
+            and merged.get("problem")
+            and not merged.get("landmark")
+        ):
+            route = "clarify_landmark"
         elif state.get("initial_keypad_choice") == "confirm" and merged.get("availability") != "unavailable":
             merged["intent"] = "confirm"
             route = "decision"
@@ -549,7 +666,10 @@ def build_serviceflow_graph(
                 "messages": _append_msg(state, "assistant", reply, "clarify"),
             }
 
-        if r == "clarify_contradiction":
+        if r == "clarify_landmark":
+            reply = format_landmark_question(state.get("selected_language"))
+            reason = "Appliance problem captured; asking customer for a nearby address landmark."
+        elif r == "clarify_contradiction":
             reply = (
                 "You pressed 1 to confirm earlier, but mentioned you will not be home. "
                 "We have NOT confirmed the visit yet. Would you like to cancel or reschedule?"
@@ -570,6 +690,7 @@ def build_serviceflow_graph(
 
         return {
             "current_node": "clarify",
+            "ivr_state": "DETAIL_COLLECTION",
             "clarification_count": clar_count,
             "status": "awaiting_input",
             "next_prompt": reply,
@@ -623,12 +744,13 @@ def build_serviceflow_graph(
             reply = f"{res.reason} Routing to our human scheduling team."
         else:
             status = "completed"
-            reply = res.reason
+            reply = format_closing_note(res.reason, state.get("selected_language"))
             if wl_offer:
                 reply += f" (Waitlist offer sent to {wl_offer['customer_name']}; awaiting acceptance.)"
 
         return {
             "current_node": "decision_agent",
+            "ivr_state": "DETAIL_COLLECTION" if res.decision == DecisionCode.OFFER_ALTERNATIVES else "ENDED",
             "status": status,
             "next_prompt": reply,
             "decision": res_dict,
@@ -665,6 +787,7 @@ def build_serviceflow_graph(
 
         return {
             "current_node": "handoff",
+            "ivr_state": "ENDED",
             "status": "handoff_pending",
             "human_handoff": True,
             "handoff_reason": reason,

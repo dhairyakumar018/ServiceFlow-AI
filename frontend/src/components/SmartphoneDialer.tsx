@@ -15,17 +15,26 @@ import {
   Wifi,
 } from "lucide-react";
 import { playDtmfTone, playRingPulse } from "../lib/audio";
-import { CALL_STATE_META, canAcceptDtmf, canToggleHold, isCallActive, type CallLifecycleState } from "../lib/callMachine";
+import {
+  AUDIO_STATE_LABELS,
+  IVR_STATE_LABELS,
+  canAcceptDtmfForIvr,
+  canHoldForIvr,
+  getKeypadContextHint,
+  isIvrInCall,
+  type AudioActivityState,
+  type IvrWorkflowState,
+} from "../lib/callMachine";
 import { getInitials } from "./StatusBadge";
 
-const DIALER_KEYS: Array<{ digit: string; sub: string; hint?: string }> = [
-  { digit: "1", sub: "", hint: "Confirm" },
-  { digit: "2", sub: "ABC", hint: "Cancel" },
-  { digit: "3", sub: "DEF", hint: "Resched" },
+const DIALER_KEYS: Array<{ digit: string; sub: string }> = [
+  { digit: "1", sub: "" },
+  { digit: "2", sub: "ABC" },
+  { digit: "3", sub: "DEF" },
   { digit: "4", sub: "GHI" },
   { digit: "5", sub: "JKL" },
   { digit: "6", sub: "MNO" },
-  { digit: "7", sub: "PQRS", hint: "Invalid" },
+  { digit: "7", sub: "PQRS" },
   { digit: "8", sub: "TUV" },
   { digit: "9", sub: "WXYZ" },
   { digit: "*", sub: "" },
@@ -37,7 +46,10 @@ interface Props {
   customerName: string;
   appliance: string;
   slotLabel: string;
-  callState: CallLifecycleState;
+  ivrState: IvrWorkflowState;
+  audioState: AudioActivityState;
+  selectedLanguage: string | null;
+  micPermission: "unknown" | "granted" | "denied";
   durationSec: number;
   muted: boolean;
   speakerOn: boolean;
@@ -67,29 +79,40 @@ function formatDuration(sec: number): string {
   return `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
 }
 
-const TONE_TEXT: Record<string, string> = {
-  neutral: "text-slate-400",
-  active: "text-emerald-400",
-  processing: "text-blue-300",
-  speaking: "text-sky-300",
-  warn: "text-amber-300",
-  error: "text-rose-400",
-};
+function keyHint(digit: string, ivr: IvrWorkflowState): string {
+  if (ivr === "LANGUAGE_SELECTION") {
+    if (digit === "1") return "ENGLISH";
+    if (digit === "2") return "HINDI";
+  }
+  if (ivr === "APPOINTMENT_SELECTION") {
+    if (digit === "1") return "CONFIRM";
+    if (digit === "2") return "CANCEL";
+    if (digit === "3") return "RESCHED";
+  }
+  return "";
+}
 
-const TONE_DOT: Record<string, string> = {
-  neutral: "bg-slate-500",
-  active: "bg-emerald-400",
-  processing: "bg-blue-400 animate-pulse",
-  speaking: "bg-sky-400 animate-pulse",
-  warn: "bg-amber-400 animate-pulse",
-  error: "bg-rose-400",
+const AUDIO_COLOR: Record<AudioActivityState, string> = {
+  IDLE: "text-slate-400",
+  SPEAKING: "text-sky-300",
+  LISTENING: "text-emerald-400",
+  CUSTOMER_SPEAKING: "text-emerald-300",
+  TRANSCRIBING: "text-blue-300",
+  PROCESSING: "text-blue-300",
+  MUTED: "text-amber-300",
+  ON_HOLD: "text-amber-300",
+  NO_ANSWER: "text-amber-300",
+  ERROR: "text-rose-400",
 };
 
 export function SmartphoneDialer({
   customerName,
   appliance,
   slotLabel,
-  callState,
+  ivrState,
+  audioState,
+  selectedLanguage,
+  micPermission,
   durationSec,
   muted,
   speakerOn,
@@ -119,29 +142,28 @@ export function SmartphoneDialer({
   }, []);
 
   useEffect(() => {
-    if (callState !== "incoming" && callState !== "ringing") return;
+    if (ivrState !== "RINGING") return;
     playRingPulse(ringEnabled);
     const t = setInterval(() => playRingPulse(ringEnabled), 1900);
     return () => clearInterval(t);
-  }, [callState, ringEnabled]);
+  }, [ivrState, ringEnabled]);
 
-  const inCall = isCallActive(callState);
-  const dtmfEnabledNow = canAcceptDtmf(callState);
-  const holdAllowed = canToggleHold(callState);
-  const meta = CALL_STATE_META[callState];
+  const inCall = isIvrInCall(ivrState);
+  const dtmfEnabledNow = canAcceptDtmfForIvr(ivrState) && audioState !== "PROCESSING";
+  const holdAllowed = canHoldForIvr(ivrState);
   const islandExpanded =
-    ["ai_speaking", "processing", "incoming", "ringing", "customer_speaking"].includes(callState) || micLevel > 0.08;
+    audioState === "SPEAKING" ||
+    audioState === "CUSTOMER_SPEAKING" ||
+    audioState === "PROCESSING" ||
+    ivrState === "RINGING" ||
+    micLevel > 0.08;
 
-  // Keyboard shortcuts for DTMF when user is not typing in an input/textarea
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (dtmfEnabledNow && /^[0-9*#]$/.test(e.key)) {
-        handleDigit(e.key);
-      } else if (inCall && e.key === "Escape") {
-        onEndCall();
-      }
+      if (dtmfEnabledNow && /^[0-9*#]$/.test(e.key)) handleDigit(e.key);
+      else if (inCall && e.key === "Escape") onEndCall();
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -154,15 +176,17 @@ export function SmartphoneDialer({
     onKeypadPress(digit);
   }
 
+  const contextHint = getKeypadContextHint(ivrState);
+
   return (
     <div className="flex flex-col items-center">
-      <div className="relative w-full max-w-[310px] rounded-[42px] border-[3px] border-slate-700 bg-[#05070B] p-2.5 shadow-[0_18px_45px_-12px_rgba(2,6,23,0.55)] ring-1 ring-white/10">
+      <div className="relative w-full max-w-[312px] rounded-[42px] border-[3px] border-slate-700 bg-[#05070B] p-2.5 shadow-[0_18px_45px_-12px_rgba(2,6,23,0.55)] ring-1 ring-white/10">
         <span className="pointer-events-none absolute -left-[5px] top-24 h-7 w-[3px] rounded-l bg-slate-600" />
         <span className="pointer-events-none absolute -left-[5px] top-36 h-12 w-[3px] rounded-l bg-slate-600" />
         <span className="pointer-events-none absolute -right-[5px] top-32 h-14 w-[3px] rounded-r bg-slate-600" />
 
-        <div className="flex min-h-[608px] flex-col justify-between overflow-hidden rounded-[33px] bg-[#080C15] px-4 pb-5 pt-2.5 text-white">
-          {/* Status Bar + Dynamic Island */}
+        <div className="flex min-h-[622px] flex-col justify-between overflow-hidden rounded-[33px] bg-[#080C15] px-4 pb-5 pt-2.5 text-white">
+          {/* Status bar & Dynamic Island */}
           <div>
             <div className="relative flex items-center justify-between px-1.5 text-[11px] font-medium text-slate-200">
               <span className="tabular-nums">{clock}</span>
@@ -173,8 +197,8 @@ export function SmartphoneDialer({
               >
                 {islandExpanded ? (
                   <div className="flex w-full items-center justify-between">
-                    <span className={`h-1.5 w-1.5 rounded-full ${callState === "ai_speaking" ? "bg-sky-400" : "bg-emerald-400"}`} />
-                    <LiveBars level={callState === "ai_speaking" ? 0.72 : Math.max(0.15, micLevel)} active={true} />
+                    <span className={`h-1.5 w-1.5 rounded-full ${audioState === "SPEAKING" ? "bg-sky-400" : "bg-emerald-400"}`} />
+                    <LiveBars level={audioState === "SPEAKING" ? 0.72 : Math.max(0.15, micLevel)} active={true} />
                   </div>
                 ) : (
                   <span className="ml-auto mr-2 h-2 w-2 rounded-full bg-slate-800 ring-1 ring-slate-700" />
@@ -187,38 +211,54 @@ export function SmartphoneDialer({
               </div>
             </div>
 
-            <div className="mt-4 flex justify-center">
-              <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[9.5px] font-semibold uppercase tracking-[0.12em] text-amber-300">
-                Simulated Browser Call
+            {/* Simulation & Mic Permission Pills */}
+            <div className="mt-3.5 flex items-center justify-center gap-1.5">
+              <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.11em] text-amber-300">
+                Simulated Call
+              </span>
+              <span
+                className={`rounded-full border px-2 py-0.5 text-[9px] font-medium ${
+                  micPermission === "granted"
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                    : micPermission === "denied"
+                    ? "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                    : "border-white/10 bg-white/5 text-slate-400"
+                }`}
+              >
+                Mic: {micPermission}
               </span>
             </div>
 
             {/* Contact Header */}
-            <div className="mt-3.5 flex flex-col items-center text-center">
+            <div className="mt-3 flex flex-col items-center text-center">
               <div className="relative flex h-14 w-14 items-center justify-center rounded-full bg-slate-800/90 text-lg font-semibold text-white ring-1 ring-white/10">
                 {getInitials(customerName || "SF")}
-                {(callState === "ai_speaking" || callState === "incoming" || callState === "ringing") && (
+                {(audioState === "SPEAKING" || ivrState === "RINGING") && (
                   <span className="absolute -inset-1 rounded-full border border-sky-400/50 animate-ping" />
                 )}
               </div>
-              <h3 className="mt-2.5 text-[15.5px] font-semibold tracking-tight text-white">{customerName}</h3>
-              <p className="text-[11px] text-slate-400">
+              <h3 className="mt-2 text-[15px] font-semibold tracking-tight text-white">{customerName}</h3>
+              <p className="text-[10.5px] text-slate-400">
                 {appliance.replace(/_/g, " ")} · {slotLabel}
+                {selectedLanguage ? ` · ${selectedLanguage.toUpperCase()}` : ""}
               </p>
 
-              <div className={`mt-1.5 flex items-center gap-1.5 text-[11.5px] font-medium ${TONE_TEXT[meta.tone]}`}>
-                <span className={`h-1.5 w-1.5 rounded-full ${TONE_DOT[meta.tone]}`} />
-                <span>{meta.label}</span>
+              {/* Separated IVR Workflow State + Live Audio State */}
+              <div className="mt-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-blue-300">
+                {IVR_STATE_LABELS[ivrState]}
+              </div>
+              <div className={`mt-0.5 flex items-center gap-1.5 text-[11px] font-medium ${AUDIO_COLOR[audioState]}`}>
+                <span className={`h-1.5 w-1.5 rounded-full ${audioState === "LISTENING" || audioState === "CUSTOMER_SPEAKING" ? "bg-emerald-400 animate-pulse" : audioState === "SPEAKING" ? "bg-sky-400 animate-pulse" : audioState === "ERROR" ? "bg-rose-400" : "bg-slate-500"}`} />
+                <span>{AUDIO_STATE_LABELS[audioState]}</span>
               </div>
 
               {inCall && (
-                <div className="mt-1 font-mono text-xs tabular-nums text-slate-300">
+                <div className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-300">
                   {formatDuration(durationSec)}
                 </div>
               )}
 
-              {/* Playback progress when AI is speaking */}
-              {callState === "ai_speaking" && (
+              {audioState === "SPEAKING" && (
                 <div className="mt-2 h-1 w-40 overflow-hidden rounded-full bg-white/10">
                   <div
                     className="h-full bg-sky-400 transition-all duration-150"
@@ -227,68 +267,68 @@ export function SmartphoneDialer({
                 </div>
               )}
 
-              {/* Live RMS microphone bar when listening/speaking */}
-              {(callState === "listening" || callState === "customer_speaking") && !muted && (
+              {(audioState === "LISTENING" || audioState === "CUSTOMER_SPEAKING") && !muted && (
                 <div className="mt-2">
-                  <LiveBars level={micLevel} active={micLevel > 0.05} color="bg-emerald-400" />
+                  <LiveBars level={micLevel} active={micLevel > 0.04} color="bg-emerald-400" />
                 </div>
               )}
 
-              {callState === "error" && errorText && (
-                <p className="mt-1.5 max-w-[230px] truncate rounded bg-rose-950/60 px-2 py-0.5 text-[10px] text-rose-300">
+              {audioState === "ERROR" && errorText && (
+                <p className="mt-1.5 max-w-[240px] truncate rounded bg-rose-950/60 px-2 py-0.5 text-[10px] text-rose-300">
                   {errorText}
                 </p>
               )}
             </div>
           </div>
 
-          {/* 12-Key DTMF Dialer */}
-          <div className="my-2.5">
+          {/* Context-Aware 12-Key DTMF Dialer */}
+          <div className="my-2">
+            <div className="mb-1.5 flex items-center justify-between px-1 text-[10px] font-medium text-slate-300">
+              <span className="truncate">{contextHint}</span>
+              {lastKey && <span className="font-mono text-blue-300">#{lastKey}</span>}
+            </div>
             {showKeypad ? (
-              <>
-                <div className="mb-1.5 flex items-center justify-between px-1 text-[10px] text-slate-500">
-                  <span>1 Confirm · 2 Cancel · 3 Reschedule</span>
-                  {lastKey && <span className="font-mono text-blue-300">Key: {lastKey}</span>}
-                </div>
-                <div className="grid grid-cols-3 gap-x-4 gap-y-2 px-2">
-                  {DIALER_KEYS.map(({ digit, sub, hint }) => {
-                    const isPressed = pressedKey === digit;
-                    return (
-                      <button
-                        key={digit}
-                        type="button"
-                        onClick={() => handleDigit(digit)}
-                        disabled={!dtmfEnabledNow}
-                        title={hint ? `${digit} — ${hint}` : `Press ${digit}`}
-                        className={`flex h-[50px] flex-col items-center justify-center rounded-full border transition-all duration-100 ${
-                          isPressed
-                            ? "scale-95 border-blue-400 bg-blue-600/80 text-white"
-                            : !dtmfEnabledNow
-                            ? "cursor-not-allowed border-white/5 bg-white/[0.04] text-slate-500"
-                            : "border-white/10 bg-white/[0.09] text-white hover:bg-white/[0.17] active:scale-95"
-                        }`}
-                      >
-                        <span className="text-[19px] font-medium leading-none">{digit}</span>
-                        <span className="mt-0.5 text-[8.5px] font-medium tracking-[0.14em] text-slate-400">
-                          {sub || (hint ? hint.toUpperCase() : "\u00A0")}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </>
+              <div className="grid grid-cols-3 gap-x-4 gap-y-2 px-2">
+                {DIALER_KEYS.map(({ digit, sub }) => {
+                  const isPressed = pressedKey === digit;
+                  const hint = keyHint(digit, ivrState);
+                  return (
+                    <button
+                      key={digit}
+                      type="button"
+                      onClick={() => handleDigit(digit)}
+                      disabled={!dtmfEnabledNow}
+                      title={hint ? `${digit} — ${hint}` : `Press ${digit}`}
+                      className={`flex h-[50px] flex-col items-center justify-center rounded-full border transition-all duration-100 ${
+                        isPressed
+                          ? "scale-95 border-blue-400 bg-blue-600/80 text-white"
+                          : !dtmfEnabledNow
+                          ? "cursor-not-allowed border-white/5 bg-white/[0.04] text-slate-500"
+                          : hint
+                          ? "border-blue-400/35 bg-blue-500/15 text-white hover:bg-blue-500/30 active:scale-95"
+                          : "border-white/10 bg-white/[0.09] text-white hover:bg-white/[0.17] active:scale-95"
+                      }`}
+                    >
+                      <span className="text-[19px] font-medium leading-none">{digit}</span>
+                      <span className={`mt-0.5 text-[8px] font-semibold tracking-[0.12em] ${hint ? "text-blue-200" : "text-slate-400"}`}>
+                        {hint || sub || "\u00A0"}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             ) : (
-              <div className="flex h-[228px] flex-col items-center justify-center rounded-2xl border border-white/5 bg-white/[0.02] px-4 text-center">
-                <LiveBars level={callState === "ai_speaking" ? 0.68 : micLevel} active={inCall} />
+              <div className="flex h-[220px] flex-col items-center justify-center rounded-2xl border border-white/5 bg-white/[0.02] px-4 text-center">
+                <LiveBars level={audioState === "SPEAKING" ? 0.68 : micLevel} active={inCall} />
                 <p className="mt-3 text-xs text-slate-400">
-                  {callState === "on_hold" ? "Call paused on hold." : "Hands-free voice mode active."}
+                  {audioState === "ON_HOLD" ? "Call paused on hold." : "Hands-free voice mode active."}
                 </p>
               </div>
             )}
           </div>
 
-          {/* Controls */}
-          <div className="space-y-3">
+          {/* Bottom Controls */}
+          <div className="space-y-2.5">
             <div className="grid grid-cols-4 gap-2 px-1">
               <ControlBtn active={muted} disabled={!inCall} onClick={onToggleMute} label={muted ? "Unmute" : "Mute"}>
                 {muted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
@@ -297,19 +337,19 @@ export function SmartphoneDialer({
                 {speakerOn ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
               </ControlBtn>
               <ControlBtn
-                active={callState === "on_hold"}
+                active={audioState === "ON_HOLD"}
                 disabled={!holdAllowed}
                 onClick={onToggleHold}
-                label={callState === "on_hold" ? "Resume" : "Hold"}
+                label={audioState === "ON_HOLD" ? "Resume" : "Hold"}
               >
-                {callState === "on_hold" ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
+                {audioState === "ON_HOLD" ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
               </ControlBtn>
               <ControlBtn active={showKeypad} onClick={() => setShowKeypad((s) => !s)} label="Keypad">
                 <Grid3X3 className="h-4 w-4" />
               </ControlBtn>
             </div>
 
-            {callState === "incoming" ? (
+            {ivrState === "RINGING" && audioState === "IDLE" ? (
               <div className="flex items-center justify-center gap-6">
                 <button
                   type="button"
@@ -333,7 +373,7 @@ export function SmartphoneDialer({
                 <button
                   type="button"
                   onClick={onNoAnswer}
-                  disabled={callState === "processing"}
+                  disabled={audioState === "PROCESSING"}
                   className="rounded-full border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-40"
                 >
                   No Answer

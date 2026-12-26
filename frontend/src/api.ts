@@ -133,6 +133,8 @@ export interface RunState {
   customer_name: string;
   status: string;
   current_node: string;
+  ivr_state?: string;
+  selected_language?: string | null;
   next_prompt: string;
   retry_count: number;
   clarification_count: number;

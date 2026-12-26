@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Moon, Play, RotateCcw, Shield, Sun, Volume2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Mic, Moon, Play, RotateCcw, Shield, Square, Sun, Volume2 } from "lucide-react";
 import {
   api,
   getDemoSessionId,
@@ -9,7 +9,7 @@ import {
   type VoiceProvidersInfo,
 } from "../api";
 import { AudioPlaybackManager, base64ToBlob } from "../lib/audioManager";
-import { listAudioInputDevices } from "../lib/vadListener";
+import { ContinuousVoiceListener, listAudioInputDevices, type MicDiagnostics } from "../lib/vadListener";
 import type { VoicePrefs } from "./CallWorkspacePage";
 
 interface Props {
@@ -35,11 +35,71 @@ export function SettingsPage({
   const [mics, setMics] = useState<MediaDeviceInfo[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [micTesting, setMicTesting] = useState(false);
+  const [micTestLevel, setMicTestLevel] = useState(0);
+  const [micTestPartial, setMicTestPartial] = useState("");
+  const [micTestFinal, setMicTestFinal] = useState("");
+  const [micTestDiag, setMicTestDiag] = useState<MicDiagnostics | null>(null);
+  const micListenerRef = useRef<ContinuousVoiceListener | null>(null);
+  const micTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     api.voiceProviders().then(setProviders).catch(() => {});
     listAudioInputDevices().then(setMics).catch(() => {});
+    return () => {
+      micListenerRef.current?.stop();
+      if (micTimerRef.current) clearTimeout(micTimerRef.current);
+    };
   }, []);
+
+  function stopMicTest() {
+    if (micTimerRef.current) {
+      clearTimeout(micTimerRef.current);
+      micTimerRef.current = null;
+    }
+    micListenerRef.current?.stop();
+    micListenerRef.current = null;
+    setMicTesting(false);
+    setMicTestLevel(0);
+  }
+
+  async function toggleMicTest() {
+    if (micTesting) {
+      stopMicTest();
+      return;
+    }
+    setMsg(null);
+    setMicTestPartial("");
+    setMicTestFinal("");
+    const listener = new ContinuousVoiceListener();
+    micListenerRef.current = listener;
+    listener.setCallbacks({
+      onLevel: (lvl) => setMicTestLevel(lvl),
+      onDiagnostics: (d) => setMicTestDiag(d),
+      onPartialTranscript: (t) => setMicTestPartial(t),
+      onFinalTranscript: (t) => {
+        setMicTestFinal(t);
+        setMicTestPartial("");
+      },
+      onError: (err) => setMsg(`Mic test error: ${err}`),
+    });
+    setMicTesting(true);
+    const ok = await listener.start(
+      {
+        deviceId: voicePrefs.micDeviceId || undefined,
+        silenceMs: voicePrefs.silenceMs,
+        energyThreshold: voicePrefs.energyThreshold,
+        language: voicePrefs.language === "hi-IN" ? "hi-IN" : "en-IN",
+      },
+      false,
+      false
+    );
+    if (!ok) {
+      setMicTesting(false);
+      return;
+    }
+    micTimerRef.current = window.setTimeout(() => stopMicTest(), 12000);
+  }
 
   const selectedTtsMeta = providers?.tts.providers.find((p) => p.id === voicePrefs.ttsProvider);
 
@@ -129,7 +189,7 @@ export function SettingsPage({
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
             <Volume2 className="h-4 w-4 text-blue-600" /> Voice &amp; Calling Providers
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button
               onClick={testConnection}
               className="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200"
@@ -137,13 +197,53 @@ export function SettingsPage({
               Connection Test
             </button>
             <button
+              onClick={toggleMicTest}
+              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium ${
+                micTesting
+                  ? "bg-rose-600 text-white hover:bg-rose-700"
+                  : "border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+              }`}
+            >
+              {micTesting ? <Square className="h-3 w-3 fill-current" /> : <Mic className="h-3 w-3" />}
+              {micTesting ? "Stop Mic Test" : "Test Microphone"}
+            </button>
+            <button
               onClick={previewVoice}
               className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-700"
             >
-              <Play className="h-3 w-3" /> Preview Voice
+              <Play className="h-3 w-3" /> Test Voice
             </button>
           </div>
         </div>
+
+        {(micTesting || micTestFinal || micTestDiag?.lastError) && (
+          <div className="space-y-1.5 rounded-md border border-emerald-200 bg-emerald-50/70 p-3 text-xs dark:border-emerald-800/70 dark:bg-emerald-950/30">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-emerald-900 dark:text-emerald-200">
+                Microphone Self-Test (does not modify any appointment)
+              </span>
+              <span className="font-mono text-[10.5px] text-emerald-700 dark:text-emerald-300">
+                perm: {micTestDiag?.permission || "—"} · track: {micTestDiag?.trackStatus || "—"} · stt:{" "}
+                {micTestDiag?.recognitionActive ? "active" : "idle"} ({micTestDiag?.sttLanguage || "en-IN"})
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-emerald-200/70 dark:bg-emerald-900">
+              <div
+                className="h-full bg-emerald-600 transition-all duration-75"
+                style={{ width: `${Math.round(micTestLevel * 100)}%` }}
+              />
+            </div>
+            <div className="text-[11px] text-slate-700 dark:text-slate-200">
+              <strong>Partial:</strong> {micTestPartial || "—"} &nbsp;·&nbsp; <strong>Final:</strong>{" "}
+              {micTestFinal || "(speak a short sentence…)"}
+            </div>
+            {micTestDiag?.lastError && (
+              <div className="text-[11px] text-rose-700 dark:text-rose-300">
+                <strong>Error:</strong> {micTestDiag.lastError}
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <SelectField

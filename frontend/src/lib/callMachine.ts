@@ -1,53 +1,99 @@
-export type CallLifecycleState =
-  | "idle"
-  | "incoming"
-  | "ringing"
-  | "connecting"
-  | "connected"
-  | "ai_speaking"
-  | "listening"
-  | "customer_speaking"
-  | "processing"
-  | "on_hold"
-  | "muted"
-  | "ending"
-  | "ended"
-  | "no_answer"
-  | "error";
+// Strictly separated Business IVR State (backend-owned) and Audio Activity State (transport/mic-owned).
 
-export interface CallStateMeta {
-  label: string;
-  shortLabel: string;
-  tone: "neutral" | "active" | "processing" | "speaking" | "warn" | "error";
-  inCall: boolean;
-}
+export type IvrWorkflowState =
+  | "IDLE"
+  | "RINGING"
+  | "CONNECTING"
+  | "LANGUAGE_SELECTION"
+  | "APPOINTMENT_SELECTION"
+  | "DETAIL_COLLECTION"
+  | "DECISION"
+  | "CLOSING"
+  | "ENDED"
+  | "ERROR";
 
-export const CALL_STATE_META: Record<CallLifecycleState, CallStateMeta> = {
-  idle: { label: "Ready to simulate call", shortLabel: "Ready", tone: "neutral", inCall: false },
-  incoming: { label: "Incoming simulated call", shortLabel: "Incoming", tone: "active", inCall: false },
-  ringing: { label: "Ringing virtual line…", shortLabel: "Ringing", tone: "warn", inCall: true },
-  connecting: { label: "Connecting to agent…", shortLabel: "Connecting", tone: "warn", inCall: true },
-  connected: { label: "Connected (simulated call)", shortLabel: "Connected", tone: "active", inCall: true },
-  ai_speaking: { label: "AI speaking…", shortLabel: "AI Speaking", tone: "speaking", inCall: true },
-  listening: { label: "Listening for customer…", shortLabel: "Listening", tone: "active", inCall: true },
-  customer_speaking: { label: "Customer speaking…", shortLabel: "Speaking", tone: "active", inCall: true },
-  processing: { label: "Agent processing…", shortLabel: "Processing", tone: "processing", inCall: true },
-  on_hold: { label: "Call on hold", shortLabel: "On Hold", tone: "warn", inCall: true },
-  muted: { label: "Microphone muted", shortLabel: "Muted", tone: "warn", inCall: true },
-  ending: { label: "Ending call…", shortLabel: "Ending", tone: "neutral", inCall: true },
-  ended: { label: "Call ended", shortLabel: "Ended", tone: "neutral", inCall: false },
-  no_answer: { label: "No answer recorded", shortLabel: "No Answer", tone: "warn", inCall: false },
-  error: { label: "Connection error", shortLabel: "Error", tone: "error", inCall: false },
+export type AudioActivityState =
+  | "IDLE"
+  | "SPEAKING"
+  | "LISTENING"
+  | "CUSTOMER_SPEAKING"
+  | "TRANSCRIBING"
+  | "PROCESSING"
+  | "MUTED"
+  | "ON_HOLD"
+  | "NO_ANSWER"
+  | "ERROR";
+
+export const IVR_STATE_LABELS: Record<IvrWorkflowState, string> = {
+  IDLE: "Ready",
+  RINGING: "Ringing…",
+  CONNECTING: "Connecting…",
+  LANGUAGE_SELECTION: "Language Selection",
+  APPOINTMENT_SELECTION: "Appointment Menu",
+  DETAIL_COLLECTION: "Collecting Details",
+  DECISION: "Scheduling Decision",
+  CLOSING: "Closing Call",
+  ENDED: "Call Ended",
+  ERROR: "Call Error",
 };
 
-export function isCallActive(state: CallLifecycleState): boolean {
-  return CALL_STATE_META[state].inCall;
+export const AUDIO_STATE_LABELS: Record<AudioActivityState, string> = {
+  IDLE: "Audio idle",
+  SPEAKING: "AI speaking…",
+  LISTENING: "Listening…",
+  CUSTOMER_SPEAKING: "Speech detected",
+  TRANSCRIBING: "Transcribing…",
+  PROCESSING: "Processing…",
+  MUTED: "Microphone muted",
+  ON_HOLD: "Call on hold",
+  NO_ANSWER: "No answer",
+  ERROR: "Audio error",
+};
+
+export function isIvrInCall(ivr: IvrWorkflowState): boolean {
+  return [
+    "RINGING",
+    "CONNECTING",
+    "LANGUAGE_SELECTION",
+    "APPOINTMENT_SELECTION",
+    "DETAIL_COLLECTION",
+    "DECISION",
+    "CLOSING",
+  ].includes(ivr);
 }
 
-export function canAcceptDtmf(state: CallLifecycleState): boolean {
-  return ["connected", "ai_speaking", "listening", "customer_speaking", "muted"].includes(state);
+export function canAcceptDtmfForIvr(ivr: IvrWorkflowState): boolean {
+  return ["LANGUAGE_SELECTION", "APPOINTMENT_SELECTION", "DETAIL_COLLECTION"].includes(ivr);
 }
 
-export function canToggleHold(state: CallLifecycleState): boolean {
-  return ["connected", "ai_speaking", "listening", "customer_speaking", "muted", "on_hold"].includes(state);
+export function canHoldForIvr(ivr: IvrWorkflowState): boolean {
+  return ["LANGUAGE_SELECTION", "APPOINTMENT_SELECTION", "DETAIL_COLLECTION"].includes(ivr);
+}
+
+export function getKeypadContextHint(ivr: IvrWorkflowState): string {
+  if (ivr === "LANGUAGE_SELECTION") return "1 — English · 2 — Hindi";
+  if (ivr === "APPOINTMENT_SELECTION") return "1 — Confirm · 2 — Cancel · 3 — Reschedule";
+  if (ivr === "DETAIL_COLLECTION") return "Listening to your response…";
+  return "Simulated DTMF keypad";
+}
+
+export function normalizeBackendIvrState(raw?: string | null): IvrWorkflowState {
+  switch ((raw || "").toUpperCase()) {
+    case "LANGUAGE_SELECTION":
+      return "LANGUAGE_SELECTION";
+    case "APPOINTMENT_SELECTION":
+      return "APPOINTMENT_SELECTION";
+    case "DETAIL_COLLECTION":
+      return "DETAIL_COLLECTION";
+    case "DECISION":
+      return "DECISION";
+    case "CLOSING":
+      return "CLOSING";
+    case "ENDED":
+      return "ENDED";
+    case "ERROR":
+      return "ERROR";
+    default:
+      return "LANGUAGE_SELECTION";
+  }
 }

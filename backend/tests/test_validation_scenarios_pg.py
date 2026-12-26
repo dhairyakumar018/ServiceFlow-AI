@@ -18,7 +18,9 @@ def test_case_1_presses_7_invalid_key(pg_session, clean_mongo, temp_kb):
     visit = _first_visit(pg_session)
 
     start = svc.start_run(pg_session, visit.id, event_id="c1:start")
-    assert "Press 1 to confirm" in start.next_prompt
+    assert start.ivr_state == "LANGUAGE_SELECTION"
+    assert "English" in start.next_prompt and "हिंदी" in start.next_prompt
+    svc.submit_response(pg_session, run_id=start.run_id, event_id="c1:lang", input_type="keypad", value="1")
 
     res = svc.submit_response(pg_session, run_id=start.run_id, event_id="c1:k7", input_type="keypad", value="7")
     assert res.current_node == "retry"
@@ -41,6 +43,7 @@ def test_case_2_no_answer_retains_booking_and_queues_retry(pg_session, clean_mon
     visit = _first_visit(pg_session)
 
     start = svc.start_run(pg_session, visit.id, event_id="c2:start")
+    svc.submit_response(pg_session, run_id=start.run_id, event_id="c2:lang", input_type="keypad", value="1")
     res = svc.submit_response(pg_session, run_id=start.run_id, event_id="c2:na1", input_type="no_answer")
 
     assert res.status == "retry_pending"
@@ -58,6 +61,7 @@ def test_case_3_contradiction_after_press_1(pg_session, clean_mongo, temp_kb):
     visit = _first_visit(pg_session)
 
     start = svc.start_run(pg_session, visit.id, event_id="c3:start")
+    svc.submit_response(pg_session, run_id=start.run_id, event_id="c3:lang", input_type="keypad", value="1")
     svc.submit_response(pg_session, run_id=start.run_id, event_id="c3:k1", input_type="keypad", value="1")
     res = svc.submit_response(
         pg_session,
@@ -79,6 +83,7 @@ def test_case_4_vague_time_requests_explicit_window(pg_session, clean_mongo, tem
     visit = _first_visit(pg_session)
 
     start = svc.start_run(pg_session, visit.id, event_id="c4:start")
+    svc.submit_response(pg_session, run_id=start.run_id, event_id="c4:lang", input_type="keypad", value="1")
     svc.submit_response(pg_session, run_id=start.run_id, event_id="c4:k3", input_type="keypad", value="3")
     res = svc.submit_response(
         pg_session,
@@ -102,6 +107,7 @@ def test_case_5_full_slot_offers_alternatives_no_double_booking(pg_session, clea
     orig_slot_id = orig_active.slot_id
 
     start = svc.start_run(pg_session, visit.id, event_id="c5:start")
+    svc.submit_response(pg_session, run_id=start.run_id, event_id="c5:lang", input_type="keypad", value="1")
     svc.submit_response(pg_session, run_id=start.run_id, event_id="c5:k3", input_type="keypad", value="3")
     res = svc.submit_response(
         pg_session,
@@ -138,6 +144,7 @@ def test_case_6_burning_smell_urgent_safety_handoff(pg_session, clean_mongo, tem
     visit = _first_visit(pg_session)
 
     start = svc.start_run(pg_session, visit.id, event_id="c6:start")
+    svc.submit_response(pg_session, run_id=start.run_id, event_id="c6:lang", input_type="keypad", value="1")
     svc.submit_response(pg_session, run_id=start.run_id, event_id="c6:k1", input_type="keypad", value="1")
     res = svc.submit_response(
         pg_session,
@@ -163,6 +170,7 @@ def test_case_7_unknown_repair_cost_rag_and_handoff(pg_session, clean_mongo, tem
     visit = _first_visit(pg_session)
 
     start = svc.start_run(pg_session, visit.id, event_id="c7:start")
+    svc.submit_response(pg_session, run_id=start.run_id, event_id="c7:lang", input_type="keypad", value="1")
     svc.submit_response(pg_session, run_id=start.run_id, event_id="c7:k1", input_type="keypad", value="1")
     res = svc.submit_response(
         pg_session,
