@@ -1,0 +1,32 @@
+# Pinned compatible versions verified on Python 3.12 (also compatible with Python 3.11 Docker image)
+fastapi==0.168.5
+uvicorn[standard]==0.58.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
+python-dotenv==1.2.5
+
+# Agent orchestration & LLM (LangChain 0.3 LTS — zero uuid-utils DLL dependency on Windows)
+langgraph==0.4.5
+langchain==0.3.25
+langchain-core==0.3.63
+langchain-google-genai==2.1.4
+langsmith==0.3.42
+
+# PostgreSQL & migrations (pure-Python pg8000 works smoothly on Windows; psycopg works on Linux/Docker)
+sqlalchemy==2.1.10
+alembic==1.20.1
+pg8000==1.31.8
+psycopg==3.3.11
+
+# MongoDB
+pymongo==4.20.3
+
+# RAG / Vector Store
+chromadb==1.5.9
+
+# Testing & HTTP
+pytest==9.2.0
+httpx==0.29.0
+
+# Optional heavier multilingual embedding model (install only if EMBEDDING_MODE=sentence-transformers)
+# sentence-transformers>=3.2.0
