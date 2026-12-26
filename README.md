@@ -298,10 +298,10 @@ Ten schema-validated bilingual examples are included in [data/training_examples.
 
 ```bash
 # Unit, JSONL schema, guardrails, and ChromaDB RAG (no DB required)
-pytest backend/tests/test_unit_safety_and_schema.py -v
+python -m pytest backend/tests/test_unit_safety_and_schema.py -v
 
 # Full suite (requires PostgreSQL 16 and MongoDB 7 running)
-LLM_MODE=mock pytest backend/tests/ -v
+LLM_MODE=mock python -m pytest backend/tests/ -v
 ```
 
 ### Actual Verified Runs (2026-12-26)

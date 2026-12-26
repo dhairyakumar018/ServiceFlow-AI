@@ -50,7 +50,7 @@ Before opening a pull request, ensure:
 
 1. Backend tests pass against real PostgreSQL and MongoDB (mock LLM mode works with no API keys):
    ```bash
-   LLM_MODE=mock pytest backend/tests/ -v
+   LLM_MODE=mock python -m pytest backend/tests/ -v
    ```
 2. Frontend compiles cleanly:
    ```bash
