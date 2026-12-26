@@ -17,7 +17,7 @@ export function SchedulePage({ visitDate, slots, waitlist, onDataChanged }: Prop
   async function respondWaitlist(id: number, accepted: boolean) {
     setMsg(null);
     try {
-      const res = await api.respondWaitlist(id, accepted) as { reason?: string };
+      const res = (await api.respondWaitlist(id, accepted)) as { reason?: string };
       setMsg(res.reason || "Waitlist updated.");
       onDataChanged();
     } catch (e: unknown) {
@@ -26,35 +26,41 @@ export function SchedulePage({ visitDate, slots, waitlist, onDataChanged }: Prop
   }
 
   return (
-    <div className="space-y-6">
+    <div className="mx-auto max-w-[1400px] space-y-5 p-5">
       <div>
-        <h2 className="text-xl font-semibold text-navy-900">Technician Schedule ({visitDate})</h2>
-        <p className="text-sm text-slate-600">
-          PostgreSQL partial unique indexes prevent double-booking any active technician slot.
+        <h1 className="text-lg font-semibold tracking-tight text-slate-900 dark:text-white">
+          Technician Dispatch Calendar ({visitDate})
+        </h1>
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          Backed by PostgreSQL row locking, savepoint atomic rescheduling, and partial unique indexes preventing double booking.
         </p>
       </div>
 
-      <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white shadow-sm">
-        <table className="w-full min-w-[780px] text-left text-sm">
-          <thead className="bg-slate-50 text-xs font-medium uppercase tracking-wider text-slate-500">
+      {/* Calendar Matrix */}
+      <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <table className="w-full min-w-[820px] text-left text-xs">
+          <thead className="bg-slate-50 text-[10.5px] font-medium uppercase tracking-wider text-slate-500 dark:bg-slate-800/50 dark:text-slate-400">
             <tr>
-              <th className="px-4 py-3 w-48">Technician / Skills</th>
+              <th className="w-52 px-4 py-3">Technician &amp; Skills</th>
               {windows.map((w) => (
-                <th key={w} className="px-3 py-3">{w}</th>
+                <th key={w} className="px-3 py-3 font-mono">{w}</th>
               ))}
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-200">
+          <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
             {techNames.map((tech) => {
               const techSlots = slots.filter((s) => s.technician === tech);
               const skills = techSlots[0]?.skills || [];
               return (
                 <tr key={tech} className="align-top">
-                  <td className="px-4 py-3 bg-slate-50/60">
-                    <div className="font-semibold text-navy-900">{tech}</div>
-                    <div className="mt-1 flex flex-wrap gap-1">
+                  <td className="bg-slate-50/70 px-4 py-3 dark:bg-slate-800/30">
+                    <div className="text-sm font-semibold text-slate-900 dark:text-white">{tech}</div>
+                    <div className="mt-1.5 flex flex-wrap gap-1">
                       {skills.map((sk) => (
-                        <span key={sk} className="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] text-slate-700">
+                        <span
+                          key={sk}
+                          className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                        >
                           {sk.replace(/_/g, " ")}
                         </span>
                       ))}
@@ -62,28 +68,32 @@ export function SchedulePage({ visitDate, slots, waitlist, onDataChanged }: Prop
                   </td>
                   {windows.map((w) => {
                     const s = techSlots.find((ts) => `${ts.start_time}-${ts.end_time}` === w);
-                    if (!s) return <td key={w} className="px-3 py-3 text-xs text-slate-300">—</td>;
+                    if (!s) return <td key={w} className="px-3 py-3 text-slate-300">—</td>;
                     if (!s.occupied || !s.booking) {
                       return (
-                        <td key={w} className="px-3 py-3">
-                          <div className="rounded-md border border-dashed border-emerald-300 bg-emerald-50/50 p-2.5 text-xs text-emerald-700">
-                            <div className="font-medium">Open slot</div>
-                            <div className="text-[11px] opacity-80">Slot #{s.slot_id}</div>
+                        <td key={w} className="px-2.5 py-2.5">
+                          <div className="flex h-full min-h-[86px] flex-col justify-center rounded-md border border-dashed border-emerald-300 bg-emerald-50/50 p-2.5 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/25 dark:text-emerald-300">
+                            <span className="font-semibold">Available</span>
+                            <span className="font-mono text-[10px] opacity-80">Slot #{s.slot_id}</span>
                           </div>
                         </td>
                       );
                     }
                     const b = s.booking;
                     return (
-                      <td key={w} className="px-3 py-3">
-                        <div className="rounded-md border border-slate-200 bg-white p-2.5 text-xs shadow-xs">
+                      <td key={w} className="px-2.5 py-2.5">
+                        <div className="min-h-[86px] rounded-md border border-slate-200 bg-white p-2.5 shadow-xs dark:border-slate-700 dark:bg-slate-800/70">
                           <div className="flex items-start justify-between gap-1">
-                            <span className="font-semibold text-navy-900">{b.customer}</span>
+                            <span className="font-semibold text-slate-900 dark:text-white">{b.customer}</span>
                             <StatusBadge value={b.status} />
                           </div>
-                          <div className="mt-1 text-slate-600">{b.appliance.replace(/_/g, " ")}</div>
-                          {b.problem && <div className="text-[11px] text-slate-500 truncate">{b.problem}</div>}
-                          <div className="mt-1.5 border-t border-slate-100 pt-1 text-[10px] text-slate-500">
+                          <div className="mt-1 text-[11px] text-slate-600 dark:text-slate-300">
+                            {b.appliance.replace(/_/g, " ")}
+                          </div>
+                          {b.problem && (
+                            <div className="truncate text-[10.5px] text-slate-500 dark:text-slate-400">{b.problem}</div>
+                          )}
+                          <div className="mt-2 border-t border-slate-100 pt-1 text-[10px] leading-snug text-slate-500 dark:border-slate-700 dark:text-slate-400">
                             {b.reason}
                           </div>
                         </div>
@@ -98,46 +108,61 @@ export function SchedulePage({ visitDate, slots, waitlist, onDataChanged }: Prop
       </div>
 
       {/* Waitlist */}
-      <div className="overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
-        <div className="border-b border-slate-200 px-4 py-3">
-          <h3 className="text-sm font-semibold text-navy-900">Waitlist ({waitlist.length}) — Offered After Cancellation, Booked After Acceptance</h3>
-          {msg && <p className="mt-1 text-xs text-blue-700">{msg}</p>}
+      <div className="overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Waitlist Queue ({waitlist.length})</h2>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Freed slots are offered in priority order and booked only after customer acceptance.
+            </p>
+          </div>
+          {msg && (
+            <span className="rounded bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700 dark:bg-blue-950/60 dark:text-blue-300">
+              {msg}
+            </span>
+          )}
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="bg-slate-50 text-xs font-medium uppercase tracking-wider text-slate-500">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-slate-50 text-[10.5px] font-medium uppercase tracking-wider text-slate-500 dark:bg-slate-800/50 dark:text-slate-400">
               <tr>
                 <th className="px-4 py-2.5">Priority</th>
                 <th className="px-4 py-2.5">Customer</th>
                 <th className="px-4 py-2.5">Appliance</th>
-                <th className="px-4 py-2.5">Preferred Slot</th>
+                <th className="px-4 py-2.5">Preferred Window</th>
                 <th className="px-4 py-2.5">Status</th>
                 <th className="px-4 py-2.5 text-right">Offer Action</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {waitlist.map((w) => (
-                <tr key={w.id}>
-                  <td className="px-4 py-2.5 font-medium">P{w.priority}</td>
-                  <td className="px-4 py-2.5">{w.customer_name}</td>
-                  <td className="px-4 py-2.5 text-slate-600">{w.appliance.replace(/_/g, " ")}</td>
-                  <td className="px-4 py-2.5 text-slate-600">{w.preferred_slot || "Any"}</td>
+                <tr key={w.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                  <td className="px-4 py-2.5 font-mono font-semibold text-slate-800 dark:text-slate-200">P{w.priority}</td>
+                  <td className="px-4 py-2.5 font-medium text-slate-900 dark:text-white">{w.customer_name}</td>
+                  <td className="px-4 py-2.5 text-slate-600 dark:text-slate-300">{w.appliance.replace(/_/g, " ")}</td>
+                  <td className="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-300">{w.preferred_slot || "Any"}</td>
                   <td className="px-4 py-2.5">
                     <StatusBadge value={w.status} />
-                    {w.offered_slot_id && <span className="ml-1.5 text-xs text-slate-500">(Slot #{w.offered_slot_id})</span>}
+                    {w.offered_slot_id && <span className="ml-1.5 font-mono text-[10.5px] text-slate-400">Slot #{w.offered_slot_id}</span>}
                   </td>
                   <td className="px-4 py-2.5 text-right">
                     {w.status === "offered" ? (
                       <div className="inline-flex gap-1.5">
-                        <button onClick={() => respondWaitlist(w.id, true)} className="rounded bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-700">
+                        <button
+                          onClick={() => respondWaitlist(w.id, true)}
+                          className="rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
+                        >
                           Accept
                         </button>
-                        <button onClick={() => respondWaitlist(w.id, false)} className="rounded border border-rose-300 bg-rose-50 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100">
+                        <button
+                          onClick={() => respondWaitlist(w.id, false)}
+                          className="rounded border border-rose-300 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300"
+                        >
                           Decline
                         </button>
                       </div>
                     ) : (
-                      <span className="text-xs text-slate-400">—</span>
+                      <span className="text-slate-400">—</span>
                     )}
                   </td>
                 </tr>

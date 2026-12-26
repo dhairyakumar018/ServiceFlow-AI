@@ -1,6 +1,6 @@
 const BASE = import.meta.env.VITE_API_BASE_URL || "/api";
 
-function getDemoSessionId(): string {
+export function getDemoSessionId(): string {
   try {
     const key = "serviceflow_demo_session";
     let id = window.sessionStorage.getItem(key);
@@ -16,11 +16,35 @@ function getDemoSessionId(): string {
   }
 }
 
+export function getOperatorHeader(name: "admin" | "live"): string {
+  try {
+    return window.sessionStorage.getItem(`serviceflow_key_${name}`) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setOperatorHeader(name: "admin" | "live", value: string): void {
+  try {
+    if (value.trim()) window.sessionStorage.setItem(`serviceflow_key_${name}`, value.trim());
+    else window.sessionStorage.removeItem(`serviceflow_key_${name}`);
+  } catch {
+    /* ignore */
+  }
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const extra: Record<string, string> = {};
+  const adminKey = getOperatorHeader("admin");
+  const liveKey = getOperatorHeader("live");
+  if (adminKey) extra["X-Admin-Key"] = adminKey;
+  if (liveKey) extra["X-Demo-Live-Key"] = liveKey;
+
   const res = await fetch(`${BASE}${path}`, {
     headers: {
       "Content-Type": "application/json",
       "X-Demo-Session": getDemoSessionId(),
+      ...extra,
       ...(init?.headers || {}),
     },
     ...init,
@@ -41,6 +65,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 export interface HealthInfo {
   status: string;
   simulation_mode: boolean;
+  public_demo_mode?: boolean;
   llm_mode: string;
   gemini_model: string;
   langsmith_enabled: boolean;
@@ -88,6 +113,18 @@ export interface VisitItem {
   } | null;
 }
 
+export interface RunSummary {
+  run_id: string;
+  thread_id: string;
+  visit_id: number;
+  customer_id: number;
+  status: string;
+  current_node: string;
+  trace_id: string | null;
+  trace_url: string | null;
+  updated_at: string;
+}
+
 export interface RunState {
   run_id: string;
   thread_id: string;
@@ -120,6 +157,21 @@ export interface RunState {
   llm_mode: string;
   trace_id: string | null;
   trace_url: string | null;
+}
+
+export interface RunLogs {
+  run_id: string;
+  postgres_call_responses: Array<{
+    event_id: string;
+    attempt: number;
+    input_type: string;
+    response: string;
+    outcome: string;
+    created_at: string;
+  }>;
+  mongodb_available: boolean;
+  mongodb_error: string | null;
+  mongodb_logs: Record<string, Array<Record<string, unknown>>>;
 }
 
 export interface SlotGridItem {
@@ -204,6 +256,9 @@ export const api = {
   handoffs: () => req<HandoffItem[]>("/handoffs"),
   resolveHandoff: (id: number, payload: { resolution_note: string; action: string; new_slot_id?: number | null }) =>
     req(`/handoffs/${id}/resolve`, { method: "POST", body: JSON.stringify(payload) }),
+  runs: (limit = 30) => req<RunSummary[]>(`/runs?limit=${limit}`),
+  getRun: (runId: string) => req<RunState>(`/runs/${runId}`),
+  runLogs: (runId: string) => req<RunLogs>(`/runs/${runId}/logs`),
   startRun: (visit_id: number) =>
     req<RunState>("/runs", {
       method: "POST",
@@ -223,12 +278,20 @@ export const api = {
       }),
     }),
   knowledge: () =>
-    req<{ mock_prices_disclaimer: string; embedding_mode: string; documents: Array<{ id: string; content: string; metadata: Record<string, unknown> }> }>("/knowledge"),
+    req<{
+      mock_prices_disclaimer: string;
+      embedding_mode: string;
+      documents: Array<{ id: string; content: string; metadata: Record<string, unknown> }>;
+    }>("/knowledge"),
   queryKnowledge: (query: string) =>
-    req<{ supported: boolean; answer: string; source_ids: string[]; requires_handoff: boolean; reason: string; documents: Array<{ source_id: string; content: string; score: number }> }>(
-      "/knowledge/query",
-      { method: "POST", body: JSON.stringify({ query, top_k: 3 }) }
-    ),
+    req<{
+      supported: boolean;
+      answer: string;
+      source_ids: string[];
+      requires_handoff: boolean;
+      reason: string;
+      documents: Array<{ source_id: string; content: string; score: number }>;
+    }>("/knowledge/query", { method: "POST", body: JSON.stringify({ query, top_k: 3 }) }),
   decisions: (handoffOnly = false) =>
     req<{ mongodb_available: boolean; error?: string; decisions: Array<Record<string, unknown>> }>(
       `/logs/decisions?human_handoff_only=${handoffOnly}`
