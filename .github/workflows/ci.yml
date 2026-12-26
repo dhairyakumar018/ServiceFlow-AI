@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend-tests:
+    name: Backend Lint & Tests (Mock LLM Mode)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: serviceflow
+          POSTGRES_PASSWORD: ci_test_password
+          POSTGRES_DB: serviceflow
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U serviceflow -d serviceflow"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval \"db.adminCommand('ping').ok\""
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      LLM_MODE: mock
+      LANGSMITH_TRACING: "false"
+      EMBEDDING_MODE: local-multilingual
+      DATABASE_URL: postgresql+psycopg://serviceflow:ci_test_password@localhost:5432/serviceflow
+      TEST_DATABASE_URL: postgresql+psycopg://serviceflow:ci_test_password@localhost:5432/serviceflow_test
+      MONGODB_URI: mongodb://localhost:27017
+      MONGODB_DATABASE: serviceflow
+      TEST_MONGODB_DATABASE: serviceflow_test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies and linter
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt "psycopg[binary]==3.3.11" ruff
+
+      - name: Lint backend Python code (syntax & fatal checks)
+        run: ruff check backend scripts --select E9,F63,F7,F82
+
+      - name: Verify Alembic migration & seed script
+        run: |
+          python -m alembic -c backend/alembic.ini upgrade head
+          python -m backend.app.database.seed
+
+      - name: Run full automated test suite
+        run: pytest backend/tests/ -v
+
+  frontend-build:
+    name: Frontend Typecheck & Production Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+
+      - name: Typecheck and build frontend
+        run: npm --prefix frontend run build
+
+  secret-scan:
+    name: Secret Pattern Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Scan tracked files for common secret patterns
+        run: |
+          ! git grep -nE '(AIza[0-9A-Za-z_-]{20,}|lsv2_[pt]_[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|sk-[0-9A-Za-z]{20,})'
+          ! git ls-files | grep -E '(^|/)\.env(\..+)?$' | grep -v '\.env\.example$'
