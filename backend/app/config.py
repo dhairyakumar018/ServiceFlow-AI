@@ -56,6 +56,14 @@ class Settings(BaseSettings):
     graph_recursion_limit: int = 20
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
+    # Public deployment / demo hardening
+    public_demo_mode: bool = False
+    admin_api_key: str = ""
+    demo_live_access_key: str = ""
+    rate_limit_per_minute: int = 30
+    daily_live_llm_cap: int = 50
+    enable_api_docs: bool = True
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]

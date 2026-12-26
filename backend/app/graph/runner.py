@@ -92,8 +92,15 @@ class RunService:
         configure_langsmith_env()
 
     @traceable(name="serviceflow_start_run", run_type="chain")
-    def start_run(self, db: Session, visit_id: int, event_id: str | None = None) -> RunStateResponse:
+    def start_run(
+        self,
+        db: Session,
+        visit_id: int,
+        event_id: str | None = None,
+        llm_mode_override: str | None = None,
+    ) -> RunStateResponse:
         settings = get_settings()
+        active_llm_mode = llm_mode_override or self.force_llm_mode or settings.effective_llm_mode
         visit = db.get(Visit, visit_id)
         if visit is None:
             raise ValueError(f"Visit {visit_id} not found")
@@ -132,7 +139,7 @@ class RunService:
             "human_handoff": False,
             "safety_triggered": False,
             "contradiction_detected": False,
-            "llm_mode": self.force_llm_mode or settings.effective_llm_mode,
+            "llm_mode": active_llm_mode,
             "trace_id": trace_id,
         }
 
@@ -140,7 +147,7 @@ class RunService:
             db,
             kb=self.kb,
             llm_override=self.llm_override,
-            force_llm_mode=self.force_llm_mode,
+            force_llm_mode=active_llm_mode,
         )
         final_state = graph.invoke(
             initial_state,
@@ -179,8 +186,10 @@ class RunService:
         input_type: str,
         value: str = "",
         slot_id: int | None = None,
+        llm_mode_override: str | None = None,
     ) -> RunStateResponse:
         settings = get_settings()
+        active_llm_mode = llm_mode_override or self.force_llm_mode or settings.effective_llm_mode
         run = db.get(GraphRun, run_id)
         if run is None:
             raise ValueError(f"Run {run_id} not found")
@@ -209,13 +218,13 @@ class RunService:
             "trace_id": trace_id or run.trace_id,
         }
 
-        graph = build_serviceflow_graph(
+        graph_submit = build_serviceflow_graph(
             db,
             kb=self.kb,
             llm_override=self.llm_override,
-            force_llm_mode=self.force_llm_mode,
+            force_llm_mode=active_llm_mode,
         )
-        final_state = graph.invoke(
+        final_state = graph_submit.invoke(
             turn_state,
             config={
                 "configurable": {"thread_id": run.thread_id},

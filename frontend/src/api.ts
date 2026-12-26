@@ -1,8 +1,28 @@
 const BASE = import.meta.env.VITE_API_BASE_URL || "/api";
 
+function getDemoSessionId(): string {
+  try {
+    const key = "serviceflow_demo_session";
+    let id = window.sessionStorage.getItem(key);
+    if (!id) {
+      id = typeof crypto !== "undefined" && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `sess-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      window.sessionStorage.setItem(key, id);
+    }
+    return id;
+  } catch {
+    return "anonymous";
+  }
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Demo-Session": getDemoSessionId(),
+      ...(init?.headers || {}),
+    },
     ...init,
   });
   if (!res.ok) {

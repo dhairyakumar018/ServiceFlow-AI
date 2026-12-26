@@ -1,0 +1,49 @@
+services:
+  - type: web
+    name: serviceflow-ai-api
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PUBLIC_DEMO_MODE
+        value: "true"
+      - key: ENABLE_API_DOCS
+        value: "true"
+      - key: LLM_MODE
+        value: "mock"
+      - key: GEMINI_MODEL
+        value: "gemini-3.5-flash-lite"
+      - key: EMBEDDING_MODE
+        value: "local-multilingual"
+      - key: APP_TIMEZONE
+        value: "Asia/Kolkata"
+      - key: RATE_LIMIT_PER_MINUTE
+        value: "30"
+      - key: DAILY_LIVE_LLM_CAP
+        value: "50"
+      - key: LANGSMITH_TRACING
+        value: "false"
+      - key: LANGSMITH_PROJECT
+        value: "serviceflow-ai"
+      # Secrets — enter only in the Render Dashboard, never commit values here
+      - key: DATABASE_URL
+        sync: false
+      - key: TEST_DATABASE_URL
+        sync: false
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DATABASE
+        value: "serviceflow"
+      - key: CORS_ORIGINS
+        sync: false
+      - key: ADMIN_API_KEY
+        generateValue: true
+      - key: DEMO_LIVE_ACCESS_KEY
+        sync: false
+      - key: GOOGLE_API_KEY
+        sync: false
+      - key: LANGSMITH_API_KEY
+        sync: false

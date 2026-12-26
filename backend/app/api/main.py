@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
@@ -10,6 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
+from backend.app.api.security import check_rate_limit, require_admin, resolve_request_llm_mode
 from backend.app.api.test_lab import VALIDATION_SCENARIOS, run_validation_scenario
 from backend.app.config import get_settings
 from backend.app.database.models import (
@@ -47,6 +49,17 @@ from backend.app.services.scheduling import (
 
 settings = get_settings()
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Ensure ChromaDB FAQ collection is initialized cleanly even on ephemeral container storage.
+    try:
+        knowledge_base.ingest()
+    except Exception:
+        pass
+    yield
+
+
 app = FastAPI(
     title="ServiceFlow AI API",
     description=(
@@ -55,6 +68,9 @@ app = FastAPI(
         "and LangSmith. Uses synthetic demonstration data only."
     ),
     version="1.0.0",
+    lifespan=lifespan,
+    docs_url="/docs" if settings.enable_api_docs else None,
+    redoc_url="/redoc" if settings.enable_api_docs else None,
 )
 
 app.add_middleware(
@@ -62,8 +78,17 @@ app.add_middleware(
     allow_origins=settings.cors_origin_list,
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "Idempotency-Key"],
+    allow_headers=["Content-Type", "Idempotency-Key", "X-Admin-Key", "X-Demo-Live-Key", "X-Demo-Session"],
 )
+
+
+@app.middleware("http")
+async def security_headers_middleware(request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
 
 
 @app.exception_handler(ValueError)
@@ -100,14 +125,25 @@ def health():
     return {
         "status": "ok" if pg_ok else "degraded",
         "simulation_mode": True,
-        "llm_mode": settings.effective_llm_mode,
-        "gemini_model": settings.gemini_model if settings.effective_llm_mode == "live" else "mock",
+        "public_demo_mode": settings.public_demo_mode,
+        "llm_mode": "mock" if settings.public_demo_mode else settings.effective_llm_mode,
+        "gemini_model": (
+            settings.gemini_model
+            if (settings.effective_llm_mode == "live" and not settings.public_demo_mode)
+            else "mock (live via X-Demo-Live-Key)" if settings.public_demo_mode else "mock"
+        ),
         "langsmith_enabled": bool(settings.langsmith_tracing and settings.langsmith_api_key.strip()),
         "visit_date": settings.get_visit_date().isoformat(),
         "timezone": settings.app_timezone,
         "services": {
-            "postgres": {"ok": pg_ok, "detail": pg_msg if not pg_ok else "connected"},
-            "mongodb": {"ok": mongo_ok, "detail": mongo_msg if not mongo_ok else "connected"},
+            "postgres": {
+                "ok": pg_ok,
+                "detail": "connected" if pg_ok else ("unavailable" if settings.public_demo_mode else pg_msg),
+            },
+            "mongodb": {
+                "ok": mongo_ok,
+                "detail": "connected" if mongo_ok else ("unavailable" if settings.public_demo_mode else mongo_msg),
+            },
             "chromadb": {"ok": rag_ok, "faq_entries": faq_count, "embedding_mode": settings.embedding_mode},
         },
     }
@@ -161,12 +197,12 @@ def overview(db: Session = Depends(get_db)):
     }
 
 
-@app.post("/admin/seed", tags=["admin"])
+@app.post("/admin/seed", tags=["admin"], dependencies=[Depends(require_admin)])
 def admin_seed(reset: bool = False, db: Session = Depends(get_db)):
     return seed_database(db, visit_date=settings.get_visit_date(), reset=reset)
 
 
-@app.post("/admin/outbox/flush", tags=["admin"])
+@app.post("/admin/outbox/flush", tags=["admin"], dependencies=[Depends(require_admin)])
 def admin_flush_outbox(db: Session = Depends(get_db)):
     return flush_outbox(db, store=mongo_store)
 
@@ -303,7 +339,7 @@ def list_waitlist(db: Session = Depends(get_db)):
     ]
 
 
-@app.post("/waitlist/{waitlist_id}/respond", tags=["waitlist"])
+@app.post("/waitlist/{waitlist_id}/respond", tags=["waitlist"], dependencies=[Depends(check_rate_limit)])
 def respond_waitlist(waitlist_id: int, body: WaitlistRespondRequest, db: Session = Depends(get_db)):
     try:
         res = accept_waitlist_offer(db, waitlist_id=waitlist_id, accepted=body.accepted)
@@ -342,7 +378,7 @@ def list_handoffs(status: str | None = Query(default=None), db: Session = Depend
     ]
 
 
-@app.post("/handoffs/{handoff_id}/resolve", tags=["handoffs"])
+@app.post("/handoffs/{handoff_id}/resolve", tags=["handoffs"], dependencies=[Depends(check_rate_limit)])
 def resolve_handoff(handoff_id: int, body: ResolveHandoffRequest, db: Session = Depends(get_db)):
     case = db.get(HandoffCase, handoff_id)
     if case is None:
@@ -380,10 +416,16 @@ def resolve_handoff(handoff_id: int, body: ResolveHandoffRequest, db: Session = 
     }
 
 
-@app.post("/runs", tags=["runs"])
-def start_run(body: StartRunRequest, db: Session = Depends(get_db)):
+@app.post("/runs", tags=["runs"], dependencies=[Depends(check_rate_limit)])
+def start_run(
+    body: StartRunRequest,
+    db: Session = Depends(get_db),
+    llm_mode: str = Depends(resolve_request_llm_mode),
+):
     try:
-        return run_service.start_run(db, visit_id=body.visit_id, event_id=body.event_id).model_dump(mode="json")
+        return run_service.start_run(
+            db, visit_id=body.visit_id, event_id=body.event_id, llm_mode_override=llm_mode
+        ).model_dump(mode="json")
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
@@ -415,8 +457,13 @@ def get_run(run_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail=str(exc))
 
 
-@app.post("/runs/{run_id}/responses", tags=["runs"])
-def submit_response(run_id: str, body: SubmitResponseRequest, db: Session = Depends(get_db)):
+@app.post("/runs/{run_id}/responses", tags=["runs"], dependencies=[Depends(check_rate_limit)])
+def submit_response(
+    run_id: str,
+    body: SubmitResponseRequest,
+    db: Session = Depends(get_db),
+    llm_mode: str = Depends(resolve_request_llm_mode),
+):
     try:
         return run_service.submit_response(
             db,
@@ -425,12 +472,13 @@ def submit_response(run_id: str, body: SubmitResponseRequest, db: Session = Depe
             input_type=body.input_type,
             value=body.value,
             slot_id=body.slot_id,
+            llm_mode_override=llm_mode,
         ).model_dump(mode="json")
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
 
-@app.post("/runs/{run_id}/resume", tags=["runs"])
+@app.post("/runs/{run_id}/resume", tags=["runs"], dependencies=[Depends(check_rate_limit)])
 def resume_run(run_id: str, body: ResumeRunRequest, db: Session = Depends(get_db)):
     try:
         return run_service.resume_run(db, run_id, note=body.note).model_dump(mode="json")
@@ -487,7 +535,7 @@ def list_knowledge():
     }
 
 
-@app.post("/knowledge/query", tags=["knowledge"])
+@app.post("/knowledge/query", tags=["knowledge"], dependencies=[Depends(check_rate_limit)])
 def query_knowledge(body: KnowledgeQueryRequest):
     return knowledge_base.answer_query(body.query, top_k=body.top_k).model_dump(mode="json")
 
@@ -497,7 +545,7 @@ def list_validation_scenarios():
     return VALIDATION_SCENARIOS
 
 
-@app.post("/tests/{case_id}/run", tags=["test-lab"])
+@app.post("/tests/{case_id}/run", tags=["test-lab"], dependencies=[Depends(require_admin)])
 def run_test_case(case_id: int):
     try:
         return run_validation_scenario(case_id)
